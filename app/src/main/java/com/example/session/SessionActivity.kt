@@ -2,6 +2,7 @@ package com.example.session
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
@@ -59,9 +60,12 @@ import com.example.domain.QuickCommentsDefaults
 import com.example.domain.SessionStatus
 import com.example.network.WebViewSessionPrepResult
 import com.example.scheduler.ClassScheduler
+import com.example.scheduler.WakeTestStatus
 import com.example.service.ClassAssistantService
 import com.example.ui.theme.UiLmsAssistantTheme
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -122,11 +126,20 @@ class SessionActivity : ComponentActivity() {
     private var lastAudioTapMillis = 0L
     private var lastGreetingAttemptMillis = 0L
     private var chatSendInFlight = false
+    private var chatPanelAutoOpenedOnce = false
+    private val pendingAutoMessages = ArrayDeque<MessageDecision.Send>()
     private var sessionDetailsDismissInFlight = false
     private var detectedBbbDom = false
     private var waitingRoomActive = false
     private var waitingSinceMillis = 0L
     private var lastWaitingReloadMillis = 0L
+    private var wakeTestAudioDone = false
+    private var wakeTestModalClosed = false
+    private var wakeTestModalSawNone = false
+    private var wakeTestGreetingSent = false
+    private var wakeTestOutcomeRecorded = false
+
+    private fun isWakeTestSession(): Boolean = classId == ClassScheduler.WAKE_TEST_CLASS_ID
 
     private fun isBigBlueButtonUrl(url: String): Boolean {
         val lower = url.lowercase()
@@ -144,8 +157,8 @@ class SessionActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Keep phone screen awake while actively attending a class session (no extra permission needed)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyLockScreenWakeFlags()
+        ClassAssistantService.cancelAlarmAlert(this)
         registerNetworkMonitor()
 
         classId = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_ID).orEmpty()
@@ -165,8 +178,10 @@ class SessionActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.container.settingsStore.settingsFlow.collect { latest ->
                 quickCommentsState.value = latest.quickComments
-                greetingEnabled = latest.greetingEnabled
-                joinAudioEnabled = latest.joinAudioEnabled
+                if (!isWakeTestSession()) {
+                    greetingEnabled = latest.greetingEnabled
+                    joinAudioEnabled = latest.joinAudioEnabled
+                }
                 extraAllowedHost = latest.extraBbbHost
             }
         }
@@ -334,6 +349,18 @@ class SessionActivity : ComponentActivity() {
                             if (inspection.inMeeting) {
                                 if (inspection.chatInputVisible) {
                                     wv.evaluateJavascript(BbbAutomationScripts.INSTALL_CHAT_OBSERVER_JS, null)
+                                } else if (greetingEnabled &&
+                                    audioReadyForModalDismiss &&
+                                    !chatPanelAutoOpenedOnce &&
+                                    !chatSendInFlight &&
+                                    progressState.value.closingStatus != SessionStepStatus.DONE
+                                ) {
+                                    chatPanelAutoOpenedOnce = true
+                                    lifecycleScope.launch {
+                                        if (webViewRef === wv) {
+                                            ensureMobileChatPanelOpen(wv)
+                                        }
+                                    }
                                 }
                                 val now = System.currentTimeMillis()
                                 if (greetingEnabled &&
@@ -468,8 +495,24 @@ class SessionActivity : ComponentActivity() {
         }
     }
 
+    private fun applyLockScreenWakeFlags() {
+        // Wake screen and show classroom directly over lock screen without unlocking the phone
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     override fun onResume() {
         super.onResume()
+        ClassAssistantService.cancelAlarmAlert(this)
         webViewRef?.onResume()
         webViewRef?.resumeTimers()
     }
@@ -479,7 +522,59 @@ class SessionActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyLockScreenWakeFlags()
+        ClassAssistantService.cancelAlarmAlert(this)
+        val newClassId = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_ID).orEmpty()
+        val newJoinUrl = intent.getStringExtra(ClassScheduler.EXTRA_JOIN_URL).orEmpty()
+        if (newJoinUrl.isBlank()) return
+        // Tapping the ongoing notification for the same class should not reload the room
+        if (newClassId == classId && newJoinUrl == joinUrl) return
+
+        classId = newClassId
+        classTitle = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_TITLE) ?: "کلاس آنلاین LMS"
+        joinUrl = newJoinUrl
+        startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
+        endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
+        isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+        triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
+        pendingAutoMessages.clear()
+        val app = application as LmsAssistantApp
+        lifecycleScope.launch {
+            prepareAndLoadSession(app)
+        }
+    }
+
     override fun onDestroy() {
+        if (isWakeTestSession() &&
+            !wakeTestOutcomeRecorded &&
+            ClassScheduler.wakeTestFlow.value.status == WakeTestStatus.FIRED
+        ) {
+            wakeTestOutcomeRecorded = true
+            val detail = buildString {
+                append("تست قبل از تکمیل همه مراحل بسته شد (صوت: ")
+                append(if (wakeTestAudioDone) "وصل" else "ناقص")
+                append(" | جزئیات جلسه: ")
+                append(
+                    when {
+                        wakeTestModalClosed -> "بسته شد"
+                        wakeTestModalSawNone -> "ظاهر نشد"
+                        else -> "بررسی نشد"
+                    }
+                )
+                append(" | سلام: ")
+                append(if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد")
+                append(").")
+            }
+            ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.FAILED, detail)
+            val app = applicationContext as? LmsAssistantApp
+            val title = classTitle
+            CoroutineScope(Dispatchers.IO).launch {
+                app?.container?.repository?.log(LogCategory.ERROR, "نتیجه تست بیدار شدن: $detail", classTitle = title)
+            }
+        }
         unregisterNetworkMonitor()
         destroyWebViewSafely(webViewRef)
         webViewRef = null
@@ -617,6 +712,10 @@ class SessionActivity : ComponentActivity() {
                 updateAudioStep(SessionStepStatus.DONE)
                 logEvent(LogCategory.SESSION, "اتصال صوت تنها شنونده تأیید شد.")
             }
+            if (isWakeTestSession()) {
+                wakeTestAudioDone = true
+                maybeRecordWakeTestSuccess()
+            }
             return
         }
 
@@ -639,6 +738,10 @@ class SessionActivity : ComponentActivity() {
                     audioAttempts = 0
                     showAudioRetryState.value = false
                     updateAudioStep(SessionStepStatus.DONE)
+                    if (isWakeTestSession()) {
+                        wakeTestAudioDone = true
+                        maybeRecordWakeTestSuccess()
+                    }
                 }
                 "clicked_listen_only" -> {
                     logEvent(LogCategory.SESSION, "گزینه «تنها شنونده» زده شد؛ در حال تأیید اتصال...")
@@ -682,13 +785,23 @@ class SessionActivity : ComponentActivity() {
             try {
                 if (webViewRef !== wv) return@launch
                 val firstClick = evalJsString(wv, BbbAutomationScripts.DISMISS_SESSION_DETAILS_MODAL_JS)
-                if (firstClick != "clicked") return@launch
+                if (firstClick != "clicked") {
+                    if (isWakeTestSession()) {
+                        wakeTestModalSawNone = true
+                        maybeRecordWakeTestSuccess()
+                    }
+                    return@launch
+                }
 
                 delay(450L)
                 if (webViewRef !== wv) return@launch
                 val afterFirst = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterFirst == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» بسته شد و بسته شدن آن تأیید شد.")
+                    if (isWakeTestSession()) {
+                        wakeTestModalClosed = true
+                        maybeRecordWakeTestSuccess()
+                    }
                     return@launch
                 }
 
@@ -699,6 +812,10 @@ class SessionActivity : ComponentActivity() {
                 val afterSecond = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterSecond == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» با تلاش دوم بسته شد و تأیید شد.")
+                    if (isWakeTestSession()) {
+                        wakeTestModalClosed = true
+                        maybeRecordWakeTestSuccess()
+                    }
                 } else {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» هنوز باز است؛ در بررسی بعدی دوباره تلاش می‌شود.")
                 }
@@ -706,6 +823,20 @@ class SessionActivity : ComponentActivity() {
                 sessionDetailsDismissInFlight = false
             }
         }
+    }
+
+    private fun maybeRecordWakeTestSuccess() {
+        if (!isWakeTestSession() || wakeTestOutcomeRecorded) return
+        if (!wakeTestAudioDone || !wakeTestGreetingSent) return
+        wakeTestOutcomeRecorded = true
+        val modalNote = when {
+            wakeTestModalClosed -> "پنجره جزئیات جلسه بسته شد"
+            wakeTestModalSawNone -> "پنجره جزئیات جلسه نمایش داده نشد"
+            else -> "بررسی پنجره جزئیات ادامه یافت"
+        }
+        val detail = "موفق: گوشی بیدار شد، وارد جلسه تست LMS شد، صوت تنها شنونده وصل شد، $modalNote و سلام ارسال شد."
+        ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.SUCCEEDED, detail)
+        logEvent(LogCategory.SESSION, "نتیجه تست بیدار شدن: $detail")
     }
 
     /**
@@ -745,8 +876,18 @@ class SessionActivity : ComponentActivity() {
     }
 
     private fun sendAutoMessageWithPanelOpen(decision: MessageDecision.Send) {
-        val wv = webViewRef ?: return
-        if (chatSendInFlight) return
+        val wv = webViewRef
+        if (wv == null) {
+            triggerEngine?.rollbackUnsent(decision.kind)
+            return
+        }
+        if (chatSendInFlight) {
+            // Never drop a triggered greeting or closing message if another send is in flight
+            if (pendingAutoMessages.none { it.kind == decision.kind }) {
+                pendingAutoMessages.addLast(decision)
+            }
+            return
+        }
         chatSendInFlight = true
         if (decision.kind == MessageKind.GREETING) {
             updateGreetingStep(SessionStepStatus.IN_PROGRESS)
@@ -761,12 +902,18 @@ class SessionActivity : ComponentActivity() {
                     when (decision.kind) {
                         MessageKind.GREETING -> {
                             updateGreetingStep(SessionStepStatus.DONE)
-                            app.container.repository.markGreetingSent(classId)
+                            if (!isWakeTestSession()) {
+                                app.container.repository.markGreetingSent(classId)
+                            }
                             ClassAssistantService.updateStatus(
                                 this@SessionActivity,
                                 "وارد کلاس شدی • سلام ارسال شد",
                                 greetingSent = true
                             )
+                            if (isWakeTestSession()) {
+                                wakeTestGreetingSent = true
+                                maybeRecordWakeTestSuccess()
+                            }
                         }
                         MessageKind.CLOSING_BY_CHAT,
                         MessageKind.CLOSING_BY_TIME -> {
@@ -804,8 +951,15 @@ class SessionActivity : ComponentActivity() {
                 }
             } finally {
                 chatSendInFlight = false
+                drainPendingAutoMessages()
             }
         }
+    }
+
+    private fun drainPendingAutoMessages() {
+        if (chatSendInFlight || webViewRef == null) return
+        val next = pendingAutoMessages.removeFirstOrNull() ?: return
+        sendAutoMessageWithPanelOpen(next)
     }
 
     private fun sendQuickComment(chipIndex: Int, comment: String) {
@@ -863,6 +1017,7 @@ class SessionActivity : ComponentActivity() {
                 }
             } finally {
                 chatSendInFlight = false
+                drainPendingAutoMessages()
             }
         }
     }
@@ -889,6 +1044,14 @@ class SessionActivity : ComponentActivity() {
         errorState.value = message
         updateEntryStep(SessionStepStatus.FAILED)
         val safeUrl = BbbWebViewConfig.redactSensitiveUrl(url)
+        if (isWakeTestSession() && !wakeTestOutcomeRecorded) {
+            wakeTestOutcomeRecorded = true
+            ClassScheduler.recordWakeTestOutcome(
+                context = this,
+                status = WakeTestStatus.FAILED,
+                detailFa = "ناموفق در مرحله «$step»: $message"
+            )
+        }
         logEvent(LogCategory.ERROR, "مرحله «$step»: $message" + if (safeUrl.isNotBlank()) " | $safeUrl" else "")
         val app = application as LmsAssistantApp
         app.container.recordDiagnostic(
@@ -1069,7 +1232,7 @@ class SessionActivity : ComponentActivity() {
                         loadingDetailState.value = "اتصال به اسلاید، کاربران و چت"
                     } else {
                         loadingTitleState.value = "در حال ورود به صفحه جلسه..."
-                        loadingDetailState.value = url
+                        loadingDetailState.value = BbbWebViewConfig.redactSensitiveUrl(url)
                     }
                 }
             }
@@ -1224,20 +1387,35 @@ class SessionActivity : ComponentActivity() {
         lastAudioTapMillis = 0L
         lastGreetingAttemptMillis = 0L
         chatSendInFlight = false
+        chatPanelAutoOpenedOnce = false
+        pendingAutoMessages.clear()
         sessionDetailsDismissInFlight = false
+        wakeTestAudioDone = false
+        wakeTestModalClosed = false
+        wakeTestModalSawNone = false
+        wakeTestGreetingSent = false
+        wakeTestOutcomeRecorded = false
         quickChipStatusesState.value = emptyMap()
 
         val settings = app.container.settingsStore.getCurrent()
-        greetingEnabled = settings.greetingEnabled
-        joinAudioEnabled = settings.joinAudioEnabled
+        // Explicit wake-up test always verifies full pipeline (listen-only audio + modal close + greeting)
+        greetingEnabled = if (isWakeTestSession()) true else settings.greetingEnabled
+        joinAudioEnabled = if (isWakeTestSession()) true else settings.joinAudioEnabled
         extraAllowedHost = settings.extraBbbHost
         quickCommentsState.value = settings.quickComments
 
-        val persisted = app.container.repository.getSessionById(classId)
+        val persisted = if (isWakeTestSession()) null else app.container.repository.getSessionById(classId)
         val greetDone = persisted?.greetingSent == true
         val closeDone = persisted?.closingSent == true
         if (persisted != null) {
             triggerEngine?.restoreFlags(greetDone, closeDone)
+        }
+        if (isWakeTestSession()) {
+            ClassScheduler.recordWakeTestOutcome(
+                context = this,
+                status = WakeTestStatus.FIRED,
+                detailFa = "صفحه جلسه تست باز شد؛ در حال ورود، اتصال صوت تنها شنونده، بستن جزئیات جلسه و ارسال سلام..."
+            )
         }
 
         progressState.value = SessionUiProgress(
@@ -1282,7 +1460,7 @@ class SessionActivity : ComponentActivity() {
                 is WebViewSessionPrepResult.Ready -> {
                     app.container.repository.log(
                         LogCategory.SESSION,
-                        "نشست LMS آماده شد | آدرس: $joinUrl",
+                        "نشست LMS آماده شد | آدرس: ${BbbWebViewConfig.redactSensitiveUrl(joinUrl)}",
                         classTitle = classTitle
                     )
                 }
@@ -1298,7 +1476,7 @@ class SessionActivity : ComponentActivity() {
         }
 
         loadingTitleState.value = "در حال باز کردن صفحه جلسه..."
-        loadingDetailState.value = joinUrl
+        loadingDetailState.value = BbbWebViewConfig.redactSensitiveUrl(joinUrl)
         app.container.repository.updateSessionStatus(classId, SessionStatus.ACTIVE_LISTENING)
         loadStartedMillis = System.currentTimeMillis()
         val existingWv = webViewRef

@@ -28,6 +28,7 @@ data class SchedulerSnapshot(
     val exactAlarmGranted: Boolean = true,
     val notificationsGranted: Boolean = true,
     val batteryUnrestricted: Boolean = false,
+    val fullScreenIntentGranted: Boolean = true,
     val autoJoinEnabled: Boolean = true,
     val lastUpdatedMillis: Long = 0L
 )

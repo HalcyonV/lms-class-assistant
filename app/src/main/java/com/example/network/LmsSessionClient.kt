@@ -231,37 +231,46 @@ class LmsSessionClient {
             if (!webViewCookieHeader.isNullOrBlank()) {
                 currentStep = "خواندن تقویم با نشست فعال مرورگر"
                 val calResp = httpGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, webViewCookieHeader)
-                when (val firstParse = parser.parse(calResp.body)) {
+                if (calResp.code !in 200..399) {
+                    if (username.isNullOrBlank() || password.isNullOrEmpty()) {
+                        return LmsSyncResult.NetworkError(
+                            stepFa = currentStep,
+                            messageFa = "دریافت تقویم با نشست فعال با خطای HTTP ${calResp.code} مواجه شد.",
+                            diagnosticSummary = "نشانی نهایی: ${calResp.finalUrl}"
+                        )
+                    }
+                    // Otherwise fall through to fresh dashboard login below
+                } else when (val firstParse = parser.parse(calResp.body)) {
                     is CalendarParseResult.Success -> {
-                return LmsSyncResult.Success(
-                    sessions = firstParse.sessions,
-                    strategyUsed = "${firstParse.strategyUsed} (نشست WebView)",
-                    loggedInAutomatically = false,
-                    emptyDaysFound = firstParse.emptyDaysFound,
-                    dayHeadersFound = firstParse.dayHeadersFound,
-                    loggedInUserName = firstParse.userDisplayName,
-                    diagnostics = firstParse.diagnostics
-                )
-            }
-            is CalendarParseResult.SessionExpired -> {
-                // Expected for session-only cookies — proceed to fresh dashboard login!
-            }
-            is CalendarParseResult.ParseError -> {
-                // If we have stored credentials, try a fresh login before giving up
-                if (username.isNullOrBlank() || password.isNullOrEmpty()) {
-                    return LmsSyncResult.ParseError(
-                        stepFa = currentStep,
-                        messageFa = firstParse.messageFa,
-                        diagnosticSummary = "${firstParse.diagnosticSummary} | HTTP ${calResp.code}",
-                        diagnostics = firstParse.diagnostics,
-                        loggedInAutomatically = false,
-                        loggedInUserName = firstParse.userDisplayName,
-                        hasNonEmptyDays = firstParse.hasNonEmptyDays
-                    )
+                        return LmsSyncResult.Success(
+                            sessions = firstParse.sessions,
+                            strategyUsed = "${firstParse.strategyUsed} (نشست WebView)",
+                            loggedInAutomatically = false,
+                            emptyDaysFound = firstParse.emptyDaysFound,
+                            dayHeadersFound = firstParse.dayHeadersFound,
+                            loggedInUserName = firstParse.userDisplayName,
+                            diagnostics = firstParse.diagnostics
+                        )
+                    }
+                    is CalendarParseResult.SessionExpired -> {
+                        // Expected for session-only cookies — proceed to fresh dashboard login!
+                    }
+                    is CalendarParseResult.ParseError -> {
+                        // If we have stored credentials, try a fresh login before giving up
+                        if (username.isNullOrBlank() || password.isNullOrEmpty()) {
+                            return LmsSyncResult.ParseError(
+                                stepFa = currentStep,
+                                messageFa = firstParse.messageFa,
+                                diagnosticSummary = "${firstParse.diagnosticSummary} | HTTP ${calResp.code}",
+                                diagnostics = firstParse.diagnostics,
+                                loggedInAutomatically = false,
+                                loggedInUserName = firstParse.userDisplayName,
+                                hasNonEmptyDays = firstParse.hasNonEmptyDays
+                            )
+                        }
+                    }
                 }
             }
-        }
-    }
 
     // Step 2: Require credentials to login at dashboard https://lms3.ui.ac.ir/
     if (username.isNullOrBlank() || password.isNullOrEmpty()) {

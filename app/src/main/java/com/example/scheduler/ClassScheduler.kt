@@ -2,18 +2,23 @@ package com.example.scheduler
 
 import android.Manifest
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -24,9 +29,13 @@ import com.example.domain.ScheduledAlarmEntry
 import com.example.domain.SchedulerSnapshot
 import com.example.domain.SessionStatus
 import com.example.service.ClassAssistantService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 data class ScheduleSummary(
@@ -34,6 +43,23 @@ data class ScheduleSummary(
     val exactCount: Int,
     val inexactCount: Int,
     val exactPermissionMissing: Boolean
+)
+
+enum class WakeTestStatus {
+    IDLE,
+    SCHEDULED,
+    FIRED,
+    SUCCEEDED,
+    FAILED,
+    CANCELLED
+}
+
+data class WakeTestSnapshot(
+    val status: WakeTestStatus = WakeTestStatus.IDLE,
+    val triggerAtMillis: Long = 0L,
+    val isExact: Boolean = false,
+    val detailFa: String = "",
+    val updatedAtMillis: Long = 0L
 )
 
 object ClassScheduler {
@@ -45,13 +71,62 @@ object ClassScheduler {
     const val EXTRA_MANUAL_MODE = "extra_manual_mode"
     const val PRE_JOIN_LEAD_MINUTES = 3
     const val PRE_JOIN_LEAD_MILLIS = PRE_JOIN_LEAD_MINUTES * 60_000L
+    const val LATE_JOIN_GRACE_MILLIS = 10 * 60_000L
+    const val WAKE_TEST_CLASS_ID = "wake_up_test_room"
+    const val WAKE_TEST_TITLE = "تست بیدار شدن (جلسه تست LMS)"
+    const val WAKE_TEST_DELAY_MILLIS = 2 * 60_000L
     private const val PREFS_ALARM_IDS = "lms_scheduled_ids"
     private const val KEY_IDS = "ids"
     private const val KEY_ENTRIES = "alarm_entries_v2"
+    private const val PREFS_WAKE_TEST = "lms_wake_test_state"
+    private const val KEY_WT_STATUS = "status"
+    private const val KEY_WT_TRIGGER_AT = "trigger_at"
+    private const val KEY_WT_EXACT = "is_exact"
+    private const val KEY_WT_DETAIL = "detail_fa"
+    private const val KEY_WT_UPDATED_AT = "updated_at"
     private const val PERIODIC_WORK_NAME = "ui_lms_periodic_sync"
+
+    /**
+     * Computes when an alarm should fire for [session], or returns null when NO alarm should be scheduled.
+     * Strictly prevents already-started / past classes (beyond [lateGraceMillis]) from firing immediately
+     * when the calendar is synced, after reboot, or after app updates.
+     */
+    fun computeAlarmTriggerMillis(
+        session: ClassSession,
+        nowMillis: Long,
+        preJoinLeadMillis: Long = PRE_JOIN_LEAD_MILLIS,
+        lateGraceMillis: Long = LATE_JOIN_GRACE_MILLIS
+    ): Long? {
+        if (session.isDryRun || !session.autoJoinEnabled) return null
+        if (session.status == SessionStatus.COMPLETED || session.status == SessionStatus.CANCELLED) return null
+        if (session.endTimeMillis > 0L && session.endTimeMillis <= nowMillis) return null
+        if (session.startTimeMillis <= 0L) return null
+        // Past class (already started more than lateGraceMillis ago): never trigger an immediate surprise alarm!
+        if (session.startTimeMillis + lateGraceMillis <= nowMillis) return null
+
+        val idealTrigger = session.startTimeMillis - preJoinLeadMillis
+        return if (idealTrigger > nowMillis) idealTrigger else nowMillis + 5_000L
+    }
+
+    /**
+     * Produces a deterministic non-negative 31-bit requestCode from [classId] to minimize collisions.
+     */
+    fun stableRequestCode(classId: String): Int {
+        val digest = MessageDigest.getInstance("SHA-256").digest(classId.toByteArray(Charsets.UTF_8))
+        val raw = ((digest[0].toInt() and 0x7F) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+        return raw
+    }
+
+    internal fun buildAlarmDataUri(classId: String): Uri = Uri.parse("uilms://alarm/$classId")
 
     private val _snapshotFlow = MutableStateFlow(SchedulerSnapshot())
     val snapshotFlow: StateFlow<SchedulerSnapshot> = _snapshotFlow.asStateFlow()
+
+    private val _wakeTestFlow = MutableStateFlow(WakeTestSnapshot())
+    val wakeTestFlow: StateFlow<WakeTestSnapshot> = _wakeTestFlow.asStateFlow()
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -78,6 +153,55 @@ object ClassScheduler {
         return pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
     }
 
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.canUseFullScreenIntent()
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Schedules an alarm using [AlarmManager.setAlarmClock] when exact alarms are permitted
+     * so modern Android (12–16+) reliably wakes the device out of Doze and allows lock-screen
+     * class launch. Falls back cleanly to setExactAndAllowWhileIdle -> setAndAllowWhileIdle.
+     * Shared by both real scheduled classes and the 2-minute wake-up test.
+     */
+    private fun scheduleExactOrAlarmClock(
+        context: Context,
+        am: AlarmManager,
+        triggerAt: Long,
+        operation: PendingIntent,
+        useExact: Boolean
+    ): Boolean {
+        if (!useExact) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+            return false
+        }
+        return try {
+            val showIntent = Intent(context, com.example.MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val showPi = PendingIntent.getActivity(
+                context,
+                0x4109,
+                showIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, showPi), operation)
+            true
+        } catch (_: SecurityException) {
+            try {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+                true
+            } catch (_: SecurityException) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+                false
+            }
+        }
+    }
+
     fun refreshSnapshot(context: Context, autoJoinEnabled: Boolean) {
         val savedEntries = loadPersistedEntries(context)
         _snapshotFlow.value = SchedulerSnapshot(
@@ -85,6 +209,7 @@ object ClassScheduler {
             exactAlarmGranted = canScheduleExactAlarms(context),
             notificationsGranted = isNotificationPermissionGranted(context),
             batteryUnrestricted = isBatteryUnrestricted(context),
+            fullScreenIntentGranted = canUseFullScreenIntent(context),
             autoJoinEnabled = autoJoinEnabled,
             lastUpdatedMillis = System.currentTimeMillis()
         )
@@ -93,7 +218,8 @@ object ClassScheduler {
     fun scheduleAllUpcoming(
         context: Context,
         sessions: List<ClassSession>,
-        autoJoinEnabled: Boolean
+        autoJoinEnabled: Boolean,
+        enqueueBackupWorker: Boolean = true
     ): ScheduleSummary {
         cancelAllAlarms(context)
         val useExact = canScheduleExactAlarms(context)
@@ -111,43 +237,29 @@ object ClassScheduler {
         var inexactCount = 0
 
         for (session in sessions) {
-            if (session.isDryRun || !session.autoJoinEnabled) continue
-            val isEnded = if (session.endTimeMillis > 0L) {
-                session.endTimeMillis <= now
-            } else {
-                (session.startTimeMillis + 3 * 60 * 60_000L) <= now
-            }
-            if (isEnded) continue
-            if (session.status == SessionStatus.COMPLETED || session.status == SessionStatus.CANCELLED) continue
-
-            // Pre-join 3 minutes before class start so login & listen-only connection complete on time
-            val triggerAt = (session.startTimeMillis - PRE_JOIN_LEAD_MILLIS).coerceAtLeast(now + 5_000L)
+            val triggerAt = computeAlarmTriggerMillis(session, now) ?: continue
             val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
+                data = buildAlarmDataUri(session.id)
                 putExtra(EXTRA_CLASS_ID, session.id)
                 putExtra(EXTRA_CLASS_TITLE, session.title)
                 putExtra(EXTRA_JOIN_URL, session.joinUrl)
                 putExtra(EXTRA_START_TIME, session.startTimeMillis)
                 putExtra(EXTRA_END_TIME, session.endTimeMillis)
             }
-            val requestCode = session.id.hashCode()
+            val requestCode = stableRequestCode(session.id)
             val pi = PendingIntent.getBroadcast(
                 context,
                 requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val scheduledExact = try {
-                if (useExact) {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                    true
-                } else {
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                    false
-                }
-            } catch (_: SecurityException) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                false
-            }
+            val scheduledExact = scheduleExactOrAlarmClock(
+                context = context,
+                am = am,
+                triggerAt = triggerAt,
+                operation = pi,
+                useExact = useExact
+            )
             if (scheduledExact) exactCount++ else inexactCount++
             savedIds.add(session.id)
             encodedEntries.add("${session.id}|$triggerAt|$scheduledExact")
@@ -169,11 +281,14 @@ object ClassScheduler {
             exactAlarmGranted = useExact,
             notificationsGranted = isNotificationPermissionGranted(context),
             batteryUnrestricted = isBatteryUnrestricted(context),
+            fullScreenIntentGranted = canUseFullScreenIntent(context),
             autoJoinEnabled = true,
             lastUpdatedMillis = System.currentTimeMillis()
         )
 
-        schedulePeriodicBackupWorker(context)
+        if (enqueueBackupWorker) {
+            schedulePeriodicBackupWorker(context)
+        }
         return ScheduleSummary(
             scheduledCount = exactCount + inexactCount,
             exactCount = exactCount,
@@ -193,7 +308,7 @@ object ClassScheduler {
             val id = parts[0]
             val trigger = parts[1].toLongOrNull() ?: continue
             val isExact = parts[2].toBooleanStrictOrNull() ?: false
-            if (trigger + 120 * 60_000L < now) continue
+            if (trigger + LATE_JOIN_GRACE_MILLIS < now) continue
             map[id] = ScheduledAlarmEntry(id, trigger, isExact)
         }
         return map
@@ -204,10 +319,12 @@ object ClassScheduler {
         val existingIds = prefs.getStringSet(KEY_IDS, emptySet()).orEmpty()
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         for (id in existingIds) {
-            val intent = Intent(context, ClassAlarmReceiver::class.java)
+            val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
+                data = buildAlarmDataUri(id)
+            }
             val pi = PendingIntent.getBroadcast(
                 context,
-                id.hashCode(),
+                stableRequestCode(id),
                 intent,
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
             )
@@ -239,7 +356,154 @@ object ClassScheduler {
 
     fun cancelAllWork(context: Context) {
         cancelAllAlarms(context)
+        cancelWakeUpTest(context)
         WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_WORK_NAME)
+    }
+
+    /**
+     * Schedules a one-shot wake-up test alarm [delayMillis] from now using the EXACT SAME
+     * AlarmManager -> ClassAlarmReceiver -> ClassAssistantService -> SessionActivity pipeline
+     * used for real scheduled classes. Does not modify real class alarms.
+     */
+    fun scheduleWakeUpTest(
+        context: Context,
+        delayMillis: Long = WAKE_TEST_DELAY_MILLIS,
+        nowMillis: Long = System.currentTimeMillis()
+    ): WakeTestSnapshot {
+        cancelWakeUpTestAlarmOnly(context)
+        val triggerAt = nowMillis + delayMillis.coerceAtLeast(1_000L)
+        val useExact = canScheduleExactAlarms(context)
+        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+        val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
+            data = buildAlarmDataUri(WAKE_TEST_CLASS_ID)
+            putExtra(EXTRA_CLASS_ID, WAKE_TEST_CLASS_ID)
+            putExtra(EXTRA_CLASS_TITLE, WAKE_TEST_TITLE)
+            putExtra(EXTRA_JOIN_URL, com.example.domain.LmsUrlPolicy.OFFICIAL_TEST_ROOM_URL)
+            putExtra(EXTRA_START_TIME, triggerAt)
+            putExtra(EXTRA_END_TIME, 0L)
+            putExtra(EXTRA_MANUAL_MODE, false)
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            stableRequestCode(WAKE_TEST_CLASS_ID),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val scheduledExact = scheduleExactOrAlarmClock(
+            context = context,
+            am = am,
+            triggerAt = triggerAt,
+            operation = pi,
+            useExact = useExact
+        )
+
+        val fullScreenOk = canUseFullScreenIntent(context)
+        val detail = when {
+            scheduledExact && fullScreenOk -> "آلارم دقیق تست تنظیم شد؛ ۲ دقیقه دیگر صفحه قفل بیدار می‌شود و جلسه تست LMS خودکار باز می‌شود."
+            scheduledExact -> "آلارم دقیق تنظیم شد، اما مجوز «نمایش تمام‌صفحه روی قفل» خاموش است؛ آن را فعال کنید تا بدون لمس نوتیف باز شود."
+            else -> "مجوز آلارم دقیق فعال نیست؛ تست با آلارم تقریبی تنظیم شد."
+        }
+        return persistWakeTestSnapshot(
+            context = context,
+            snapshot = WakeTestSnapshot(
+                status = WakeTestStatus.SCHEDULED,
+                triggerAtMillis = triggerAt,
+                isExact = scheduledExact,
+                detailFa = detail,
+                updatedAtMillis = nowMillis
+            )
+        )
+    }
+
+    /**
+     * Cancels a pending wake-up test alarm before it fires without touching real class alarms.
+     */
+    fun cancelWakeUpTest(context: Context): Boolean {
+        val hadScheduled = _wakeTestFlow.value.status == WakeTestStatus.SCHEDULED ||
+            readWakeTestSnapshot(context).status == WakeTestStatus.SCHEDULED
+        cancelWakeUpTestAlarmOnly(context)
+        if (hadScheduled) {
+            persistWakeTestSnapshot(
+                context = context,
+                snapshot = WakeTestSnapshot(
+                    status = WakeTestStatus.CANCELLED,
+                    triggerAtMillis = 0L,
+                    isExact = false,
+                    detailFa = "تست بیدار شدن قبل از اجرا لغو شد.",
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+        return hadScheduled
+    }
+
+    private fun cancelWakeUpTestAlarmOnly(context: Context) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
+            data = buildAlarmDataUri(WAKE_TEST_CLASS_ID)
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            stableRequestCode(WAKE_TEST_CLASS_ID),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (pi != null) {
+            am.cancel(pi)
+            pi.cancel()
+        }
+    }
+
+    fun recordWakeTestOutcome(
+        context: Context,
+        status: WakeTestStatus,
+        detailFa: String
+    ): WakeTestSnapshot {
+        val current = readWakeTestSnapshot(context)
+        return persistWakeTestSnapshot(
+            context = context,
+            snapshot = current.copy(
+                status = status,
+                detailFa = detailFa,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun refreshWakeTestSnapshot(context: Context): WakeTestSnapshot {
+        val loaded = readWakeTestSnapshot(context)
+        _wakeTestFlow.value = loaded
+        return loaded
+    }
+
+    private fun readWakeTestSnapshot(context: Context): WakeTestSnapshot {
+        val prefs = context.getSharedPreferences(PREFS_WAKE_TEST, Context.MODE_PRIVATE)
+        val rawStatus = prefs.getString(KEY_WT_STATUS, null)
+        val status = runCatching {
+            if (rawStatus != null) WakeTestStatus.valueOf(rawStatus) else WakeTestStatus.IDLE
+        }.getOrDefault(WakeTestStatus.IDLE)
+        return WakeTestSnapshot(
+            status = status,
+            triggerAtMillis = prefs.getLong(KEY_WT_TRIGGER_AT, 0L),
+            isExact = prefs.getBoolean(KEY_WT_EXACT, false),
+            detailFa = prefs.getString(KEY_WT_DETAIL, "").orEmpty(),
+            updatedAtMillis = prefs.getLong(KEY_WT_UPDATED_AT, 0L)
+        )
+    }
+
+    private fun persistWakeTestSnapshot(context: Context, snapshot: WakeTestSnapshot): WakeTestSnapshot {
+        context.getSharedPreferences(PREFS_WAKE_TEST, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_WT_STATUS, snapshot.status.name)
+            .putLong(KEY_WT_TRIGGER_AT, snapshot.triggerAtMillis)
+            .putBoolean(KEY_WT_EXACT, snapshot.isExact)
+            .putString(KEY_WT_DETAIL, snapshot.detailFa)
+            .putLong(KEY_WT_UPDATED_AT, snapshot.updatedAtMillis)
+            .apply()
+        _wakeTestFlow.value = snapshot
+        return snapshot
     }
 }
 
@@ -250,6 +514,25 @@ class ClassAlarmReceiver : BroadcastReceiver() {
         val joinUrl = intent.getStringExtra(ClassScheduler.EXTRA_JOIN_URL) ?: return
         val startTime = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         val endTime = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
+        val isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+        val isWakeTest = (classId == ClassScheduler.WAKE_TEST_CLASS_ID)
+
+        // Hold a brief CPU wake lock during handoff so the sleeping device finishes starting the service
+        val wakeLock = runCatching {
+            val pm = context.getSystemService(PowerManager::class.java)
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "uilms:alarm_handoff")?.apply {
+                setReferenceCounted(false)
+                acquire(15_000L)
+            }
+        }.getOrNull()
+
+        if (isWakeTest) {
+            ClassScheduler.recordWakeTestOutcome(
+                context = context,
+                status = WakeTestStatus.FIRED,
+                detailFa = "آلارم تست بیدار شدن اجرا شد؛ در حال باز کردن جلسه تست LMS..."
+            )
+        }
 
         val serviceIntent = Intent(context, ClassAssistantService::class.java).apply {
             action = ClassAssistantService.ACTION_START_SESSION
@@ -258,19 +541,172 @@ class ClassAlarmReceiver : BroadcastReceiver() {
             putExtra(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
             putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
             putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
+            putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
         }
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
-        } catch (_: Exception) {
-            // Android 12+ background FGS restriction fallback handled gracefully by WorkManager
+            if (isWakeTest) {
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val app = context.applicationContext as? LmsAssistantApp
+                        app?.container?.repository?.log(
+                            LogCategory.SCHEDULE,
+                            "آلارم تست بیدار شدن دریافت شد و سرویس پیش‌زمینه با همان مسیر آلارم کلاس‌ها آغاز شد.",
+                            classTitle = classTitle
+                        )
+                    } finally {
+                        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+                        pending.finish()
+                    }
+                }
+            } else {
+                wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+            }
+        } catch (e: Exception) {
+            val errDetail = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}"
+            if (isWakeTest) {
+                ClassScheduler.recordWakeTestOutcome(
+                    context = context,
+                    status = WakeTestStatus.FAILED,
+                    detailFa = "شروع سرویس پیش‌زمینه در زمان آلارم تست مسدود شد ($errDetail)."
+                )
+            }
+            val pending = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val app = context.applicationContext as? LmsAssistantApp
+                    if (!isWakeTest) {
+                        app?.container?.repository?.updateSessionStatus(classId, SessionStatus.ERROR)
+                    }
+                    app?.container?.repository?.log(
+                        LogCategory.ERROR,
+                        if (isWakeTest) {
+                            "تست بیدار شدن: شروع سرویس پیش‌زمینه ناموفق بود ($errDetail). اعلان فوری و کار جایگزین فعال شد."
+                        } else {
+                            "شروع سرویس پیش‌زمینه در زمان آلارم ناموفق بود ($errDetail). اعلان فوری و کار جایگزین فعال شد."
+                        },
+                        classTitle = classTitle
+                    )
+                    ClassAssistantService.postHighPrioritySessionAlert(
+                        context = context,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTimeMillis = startTime,
+                        endTimeMillis = endTime,
+                        isManualMode = isManualMode,
+                        messageText = "زمان کلاس فرا رسیده ولی شروع خودکار مسدود شد — برای ورود لمس کنید."
+                    )
+                    enqueueAlarmFallbackWork(
+                        context = context,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTime = startTime,
+                        endTime = endTime,
+                        reason = errDetail
+                    )
+                } finally {
+                    wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+                    pending.finish()
+                }
+            }
         }
+    }
+
+    private fun enqueueAlarmFallbackWork(
+        context: Context,
+        classId: String,
+        classTitle: String,
+        joinUrl: String,
+        startTime: Long,
+        endTime: Long,
+        reason: String
+    ) {
+        runCatching {
+            val input = Data.Builder()
+                .putString(ClassScheduler.EXTRA_CLASS_ID, classId)
+                .putString(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
+                .putString(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
+                .putLong(ClassScheduler.EXTRA_START_TIME, startTime)
+                .putLong(ClassScheduler.EXTRA_END_TIME, endTime)
+                .putString(AlarmFallbackWorker.KEY_REASON, reason)
+                .build()
+            val req = OneTimeWorkRequestBuilder<AlarmFallbackWorker>()
+                .setInputData(input)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .build()
+            WorkManager.getInstance(context).enqueue(req)
+        }
+    }
+}
+
+class AlarmFallbackWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val classId = inputData.getString(ClassScheduler.EXTRA_CLASS_ID) ?: return Result.failure()
+        val classTitle = inputData.getString(ClassScheduler.EXTRA_CLASS_TITLE) ?: "کلاس آنلاین LMS"
+        val joinUrl = inputData.getString(ClassScheduler.EXTRA_JOIN_URL) ?: return Result.failure()
+        val startTime = inputData.getLong(ClassScheduler.EXTRA_START_TIME, 0L)
+        val endTime = inputData.getLong(ClassScheduler.EXTRA_END_TIME, 0L)
+        val reason = inputData.getString(KEY_REASON).orEmpty()
+
+        val app = applicationContext as? LmsAssistantApp
+        val serviceIntent = Intent(applicationContext, ClassAssistantService::class.java).apply {
+            action = ClassAssistantService.ACTION_START_SESSION
+            putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
+            putExtra(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
+            putExtra(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
+            putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
+            putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
+        }
+        return try {
+            ContextCompat.startForegroundService(applicationContext, serviceIntent)
+            app?.container?.repository?.log(
+                LogCategory.SCHEDULE,
+                "اجرای جایگزین آلارم موفق بود و سرویس پیش‌زمینه آغاز شد.",
+                classTitle = classTitle
+            )
+            Result.success()
+        } catch (e: Exception) {
+            app?.container?.repository?.log(
+                LogCategory.ERROR,
+                "اجرای جایگزین آلارم هم مسدود شد (${e.javaClass.simpleName}; علت اولیه: $reason). لطفاً معافیت باتری را فعال کنید و از اعلان وارد شوید.",
+                classTitle = classTitle
+            )
+            ClassAssistantService.postHighPrioritySessionAlert(
+                context = applicationContext,
+                classId = classId,
+                classTitle = classTitle,
+                joinUrl = joinUrl,
+                startTimeMillis = startTime,
+                endTimeMillis = endTime,
+                isManualMode = false,
+                messageText = "شروع خودکار مسدود شد؛ برای ورود به کلاس روی این اعلان بزنید."
+            )
+            Result.success()
+        }
+    }
+
+    companion object {
+        const val KEY_REASON = "fallback_reason"
     }
 }
 
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        val supported = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED
+        )
+        if (action !in supported) return
         val pending = goAsync()
         val app = context.applicationContext as? LmsAssistantApp
         if (app == null) {
@@ -293,7 +729,12 @@ class ScheduleSyncWorker(
         if (!settings.autoJoinEnabled) return Result.success()
 
         val sessions = app.container.repository.getLiveSessions()
-        ClassScheduler.scheduleAllUpcoming(applicationContext, sessions, settings.autoJoinEnabled)
+        ClassScheduler.scheduleAllUpcoming(
+            applicationContext,
+            sessions,
+            settings.autoJoinEnabled,
+            enqueueBackupWorker = false
+        )
 
         if (app.container.credentialVault.hasCredentials()) {
             val result = app.container.syncScheduleSilently()

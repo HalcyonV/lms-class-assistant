@@ -139,12 +139,32 @@ private fun LmsAssistantRoot(
         val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
         runCatching { context.startActivity(intent) }
     }
+    val openFullScreenIntentSettings: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+            val opened = runCatching { context.startActivity(intent) }.isSuccess
+            if (!opened) {
+                val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+                runCatching { context.startActivity(fallback) }
+            }
+        } else {
+            val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+    }
 
     val liveSessions by viewModel.liveSessions.collectAsStateWithLifecycle()
     val logs by viewModel.activityLogs.collectAsStateWithLifecycle()
     val diagnosticText by viewModel.latestDiagnosticText.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val schedulerSnapshot by viewModel.schedulerSnapshot.collectAsStateWithLifecycle()
+    val wakeTestSnapshot by viewModel.wakeTestSnapshot.collectAsStateWithLifecycle()
     val hasCredentials by viewModel.hasCredentials.collectAsStateWithLifecycle()
     val maskedUsername by viewModel.maskedUsername.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
@@ -322,8 +342,12 @@ private fun LmsAssistantRoot(
                                     onRequestNotificationPermission = onRequestNotificationPermission,
                                     onOpenExactAlarmSettings = openExactAlarmSettings,
                                     onOpenBatterySettings = openBatterySettings,
+                                    onOpenFullScreenIntentSettings = openFullScreenIntentSettings,
                                     onJoinSessionClick = viewModel::launchLiveSessionNow,
                                     onOpenTestRoomClick = viewModel::launchRealTestRoom,
+                                    wakeTestSnapshot = wakeTestSnapshot,
+                                    onScheduleWakeUpTest = viewModel::scheduleWakeUpTest,
+                                    onCancelWakeUpTest = viewModel::cancelWakeUpTest,
                                     onToggleSessionAutoJoin = viewModel::toggleSessionAutoJoin,
                                     onViewLogsClick = { selectedTab = AppTab.LOGS }
                                 )
@@ -349,7 +373,8 @@ private fun LmsAssistantRoot(
                                     onResetQuickComments = viewModel::resetQuickComments,
                                     onRequestNotificationPermission = onRequestNotificationPermission,
                                     onOpenExactAlarmSettings = openExactAlarmSettings,
-                                    onOpenBatterySettings = openBatterySettings
+                                    onOpenBatterySettings = openBatterySettings,
+                                    onOpenFullScreenIntentSettings = openFullScreenIntentSettings
                                 )
                             }
                         }

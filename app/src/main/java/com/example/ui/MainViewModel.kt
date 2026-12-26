@@ -16,6 +16,7 @@ import com.example.domain.OperationMode
 import com.example.domain.SchedulerSnapshot
 import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
+import com.example.scheduler.WakeTestSnapshot
 import com.example.service.ClassAssistantService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -52,6 +53,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
 
     val schedulerSnapshot: StateFlow<SchedulerSnapshot> = ClassScheduler.snapshotFlow
+    val wakeTestSnapshot: StateFlow<WakeTestSnapshot> = ClassScheduler.wakeTestFlow
     val latestDiagnosticText: StateFlow<String?> = container.latestDiagnosticText
 
     private val _hasCredentials = MutableStateFlow(container.credentialVault.hasCredentials())
@@ -84,6 +86,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 ClassScheduler.refreshSnapshot(app, currentSettings.autoJoinEnabled)
             }
+            ClassScheduler.refreshWakeTestSnapshot(app)
         }
     }
 
@@ -374,6 +377,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             joinUrl = com.example.domain.LmsUrlPolicy.OFFICIAL_TEST_ROOM_URL
         )
         launchLiveSessionNow(testSession)
+    }
+
+    fun scheduleWakeUpTest() {
+        viewModelScope.launch {
+            val snap = ClassScheduler.scheduleWakeUpTest(app)
+            val timeStr = com.example.domain.PersianTextUtils.formatTehranTime(snap.triggerAtMillis)
+            val modeFa = if (snap.isExact) "آلارم دقیق (setAlarmClock)" else "آلارم تقریبی (مجوز آلارم دقیق خاموش است)"
+            val fsFa = if (ClassScheduler.canUseFullScreenIntent(app)) {
+                "نمایش تمام‌صفحه روی قفل: فعال"
+            } else {
+                "نمایش تمام‌صفحه روی قفل: خاموش"
+            }
+            container.repository.log(
+                LogCategory.SCHEDULE,
+                "تست بیدار شدن برای ساعت $timeStr (۲ دقیقه دیگر) با $modeFa ثبت شد ($fsFa).",
+                classTitle = ClassScheduler.WAKE_TEST_TITLE
+            )
+        }
+    }
+
+    fun cancelWakeUpTest() {
+        viewModelScope.launch {
+            val cancelled = ClassScheduler.cancelWakeUpTest(app)
+            if (cancelled) {
+                container.repository.log(
+                    LogCategory.SCHEDULE,
+                    "تست بیدار شدن قبل از اجرا لغو شد.",
+                    classTitle = ClassScheduler.WAKE_TEST_TITLE
+                )
+            }
+        }
     }
 
     fun stopActiveService() {

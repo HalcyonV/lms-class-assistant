@@ -79,7 +79,8 @@ fun SettingsScreen(
     onResetQuickComments: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
-    onOpenBatterySettings: () -> Unit
+    onOpenBatterySettings: () -> Unit,
+    onOpenFullScreenIntentSettings: () -> Unit = {}
 ) {
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showQuickCommentsDialog by remember { mutableStateOf(false) }
@@ -313,6 +314,14 @@ fun SettingsScreen(
                     hintWhenMissing = "برای ورود به‌موقع ۳ دقیقه قبل از شروع کلاس",
                     granted = schedulerSnapshot.exactAlarmGranted,
                     onClick = onOpenExactAlarmSettings
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Lock,
+                    title = "نمایش تمام‌صفحه روی صفحه قفل",
+                    hintWhenMissing = "برای باز شدن خودکار صفحه جلسه بدون لمس اعلان و بدون باز کردن قفل گوشی",
+                    granted = schedulerSnapshot.fullScreenIntentGranted,
+                    onClick = onOpenFullScreenIntentSettings
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                 PermissionRow(

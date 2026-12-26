@@ -93,14 +93,49 @@ class ClassAssistantService : Service() {
                 _activeState.value = newState
 
                 val notification = buildNotification(newState)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (e: Exception) {
+                    _activeState.value = ActiveSessionState(isRunning = false)
+                    val errDetail = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}"
+                    if (classId == ClassScheduler.WAKE_TEST_CLASS_ID) {
+                        ClassScheduler.recordWakeTestOutcome(
+                            context = this,
+                            status = com.example.scheduler.WakeTestStatus.FAILED,
+                            detailFa = "شروع سرویس پیش‌زمینه ناموفق بود ($errDetail)."
+                        )
+                    }
+                    serviceScope.launch {
+                        val app = applicationContext as? LmsAssistantApp
+                        if (classId != ClassScheduler.WAKE_TEST_CLASS_ID) {
+                            app?.container?.repository?.updateSessionStatus(classId, SessionStatus.ERROR)
+                        }
+                        app?.container?.repository?.log(
+                            LogCategory.ERROR,
+                            "شروع سرویس پیش‌زمینه ناموفق بود ($errDetail). اعلان فوری برای ورود دستی نمایش داده شد.",
+                            classTitle = classTitle
+                        )
+                    }
+                    postHighPrioritySessionAlert(
+                        context = this,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTimeMillis = startTime,
+                        endTimeMillis = endTime,
+                        isManualMode = isManualMode,
+                        messageText = "زمان کلاس فرا رسیده است؛ برای ورود دستی لمس کنید."
                     )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
 
                 serviceScope.launch {
@@ -113,20 +148,77 @@ class ClassAssistantService : Service() {
                     )
                 }
 
-                // Launch the listener-only WebView session activity
-                val launchIntent = Intent(this, SessionActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
-                    putExtra(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
-                    putExtra(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
-                    putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
-                    putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
-                    putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
+                // Build alarm-grade full-screen intent notification so locked/sleeping screens auto-open SessionActivity without tapping
+                val launchIntent = buildSessionOpenIntent(
+                    context = this,
+                    classId = classId,
+                    classTitle = classTitle,
+                    joinUrl = joinUrl,
+                    startTimeMillis = startTime,
+                    endTimeMillis = endTime,
+                    isManualMode = isManualMode
+                )
+                val fullScreenAllowed = ClassScheduler.canUseFullScreenIntent(this)
+                if (!isManualMode) {
+                    postFullScreenAlarmNotification(
+                        context = this,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTimeMillis = startTime,
+                        endTimeMillis = endTime,
+                        isManualMode = false,
+                        messageText = "زمان کلاس فرا رسید — ورود خودکار در حال انجام است."
+                    )
                 }
-                try {
+                val directLaunched = try {
                     startActivity(launchIntent)
-                } catch (_: Exception) {
-                    // User can still tap notification "باز کردن جلسه"
+                    true
+                } catch (e: Exception) {
+                    val errDetail = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}"
+                    val fallbackNote = if (fullScreenAllowed) {
+                        "اعلان تمام‌صفحه روی صفحه قفل ارسال شد."
+                    } else {
+                        "مجوز نمایش تمام‌صفحه خاموش است — اعلان فوری ارسال شد؛ برای باز شدن خودکار روی قفل، این مجوز را فعال کنید."
+                    }
+                    if (classId == ClassScheduler.WAKE_TEST_CLASS_ID && !fullScreenAllowed) {
+                        ClassScheduler.recordWakeTestOutcome(
+                            context = this,
+                            status = com.example.scheduler.WakeTestStatus.FAILED,
+                            detailFa = "باز شدن خودکار صفحه جلسه مسدود شد ($errDetail) و مجوز نمایش تمام‌صفحه خاموش است."
+                        )
+                    }
+                    serviceScope.launch {
+                        val app = applicationContext as? LmsAssistantApp
+                        app?.container?.repository?.log(
+                            LogCategory.ERROR,
+                            "باز شدن مستقیم صفحه جلسه از پس‌زمینه محدود شد ($errDetail). $fallbackNote",
+                            classTitle = classTitle
+                        )
+                    }
+                    if (isManualMode) {
+                        postFullScreenAlarmNotification(
+                            context = this,
+                            classId = classId,
+                            classTitle = classTitle,
+                            joinUrl = joinUrl,
+                            startTimeMillis = startTime,
+                            endTimeMillis = endTime,
+                            isManualMode = true,
+                            messageText = "کلاس شروع شد — برای باز کردن صفحه جلسه لمس کنید."
+                        )
+                    }
+                    false
+                }
+                if (directLaunched && !isManualMode && !fullScreenAllowed) {
+                    serviceScope.launch {
+                        val app = applicationContext as? LmsAssistantApp
+                        app?.container?.repository?.log(
+                            LogCategory.SCHEDULE,
+                            "توجه: مجوز «نمایش تمام‌صفحه روی صفحه قفل» خاموش است؛ برای اطمینان از باز شدن خودکار هنگام قفل بودن گوشی آن را فعال کنید.",
+                            classTitle = classTitle
+                        )
+                    }
                 }
                 return START_STICKY
             }
@@ -170,15 +262,15 @@ class ClassAssistantService : Service() {
     }
 
     private fun buildNotification(state: ActiveSessionState): Notification {
-        val openIntent = Intent(this, SessionActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            putExtra(ClassScheduler.EXTRA_CLASS_ID, state.classId)
-            putExtra(ClassScheduler.EXTRA_CLASS_TITLE, state.classTitle)
-            putExtra(ClassScheduler.EXTRA_JOIN_URL, state.joinUrl)
-            putExtra(ClassScheduler.EXTRA_START_TIME, state.startTimeMillis)
-            putExtra(ClassScheduler.EXTRA_END_TIME, state.endTimeMillis)
-            putExtra(ClassScheduler.EXTRA_MANUAL_MODE, state.isManualMode)
-        }
+        val openIntent = buildSessionOpenIntent(
+            context = this,
+            classId = state.classId.orEmpty(),
+            classTitle = state.classTitle,
+            joinUrl = state.joinUrl,
+            startTimeMillis = state.startTimeMillis,
+            endTimeMillis = state.endTimeMillis,
+            isManualMode = state.isManualMode
+        )
         val openPending = PendingIntent.getActivity(
             this,
             101,
@@ -216,7 +308,9 @@ class ClassAssistantService : Service() {
 
     companion object {
         const val CHANNEL_ID = "ui_lms_class_assistant_channel"
+        const val ALERT_CHANNEL_ID = "ui_lms_class_alarm_fullscreen_v2"
         const val NOTIFICATION_ID = 4101
+        const val ALERT_NOTIFICATION_ID = 4102
         const val ACTION_START_SESSION = "com.example.action.START_SESSION"
         const val ACTION_STOP = "com.example.action.STOP_SESSION"
         const val ACTION_UPDATE_STATUS = "com.example.action.UPDATE_STATUS"
@@ -229,6 +323,24 @@ class ClassAssistantService : Service() {
 
         private val _stopSignal = MutableStateFlow(0L)
         val stopSignal: StateFlow<Long> = _stopSignal.asStateFlow()
+
+        fun buildSessionOpenIntent(
+            context: Context,
+            classId: String,
+            classTitle: String,
+            joinUrl: String,
+            startTimeMillis: Long,
+            endTimeMillis: Long,
+            isManualMode: Boolean
+        ): Intent = Intent(context, SessionActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
+            putExtra(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
+            putExtra(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
+            putExtra(ClassScheduler.EXTRA_START_TIME, startTimeMillis)
+            putExtra(ClassScheduler.EXTRA_END_TIME, endTimeMillis)
+            putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
+        }
 
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -244,6 +356,124 @@ class ClassAssistantService : Service() {
                     }
                     nm.createNotificationChannel(channel)
                 }
+                if (nm.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
+                    val alertChannel = NotificationChannel(
+                        ALERT_CHANNEL_ID,
+                        "آلارم تمام‌صفحه ورود به کلاس",
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = "باز شدن خودکار صفحه جلسه روی قفل گوشی در زمان شروع کلاس"
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                        enableVibration(true)
+                        setShowBadge(true)
+                    }
+                    nm.createNotificationChannel(alertChannel)
+                }
+            }
+        }
+
+        /**
+         * Builds a high-priority CATEGORY_ALARM notification carrying a full-screen intent
+         * so locked or screen-off Android devices automatically display [SessionActivity]
+         * without requiring the user to unlock the phone or tap the notification.
+         */
+        fun buildFullScreenAlarmNotification(
+            context: Context,
+            classId: String,
+            classTitle: String,
+            joinUrl: String,
+            startTimeMillis: Long,
+            endTimeMillis: Long,
+            isManualMode: Boolean,
+            messageText: String
+        ): Notification {
+            ensureNotificationChannel(context)
+            val openIntent = buildSessionOpenIntent(
+                context = context,
+                classId = classId,
+                classTitle = classTitle,
+                joinUrl = joinUrl,
+                startTimeMillis = startTimeMillis,
+                endTimeMillis = endTimeMillis,
+                isManualMode = isManualMode
+            )
+            val openPending = PendingIntent.getActivity(
+                context,
+                (ClassScheduler.stableRequestCode(classId) xor 0x2000) and 0x7fffffff,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            return NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle(classTitle.ifBlank { context.getString(R.string.notification_default_title) })
+                .setContentText(messageText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(messageText))
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .setFullScreenIntent(openPending, true)
+                .addAction(0, context.getString(R.string.notification_open_action), openPending)
+                .build()
+        }
+
+        fun postFullScreenAlarmNotification(
+            context: Context,
+            classId: String,
+            classTitle: String,
+            joinUrl: String,
+            startTimeMillis: Long,
+            endTimeMillis: Long,
+            isManualMode: Boolean,
+            messageText: String
+        ) {
+            runCatching {
+                val notification = buildFullScreenAlarmNotification(
+                    context = context,
+                    classId = classId,
+                    classTitle = classTitle,
+                    joinUrl = joinUrl,
+                    startTimeMillis = startTimeMillis,
+                    endTimeMillis = endTimeMillis,
+                    isManualMode = isManualMode,
+                    messageText = messageText
+                )
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(ALERT_NOTIFICATION_ID, notification)
+            }
+        }
+
+        /**
+         * Posts a high-priority alarm notification with full-screen intent for lock-screen launch
+         * whenever background foreground-service start or activity launch is restricted by the OS.
+         */
+        fun postHighPrioritySessionAlert(
+            context: Context,
+            classId: String,
+            classTitle: String,
+            joinUrl: String,
+            startTimeMillis: Long,
+            endTimeMillis: Long,
+            isManualMode: Boolean,
+            messageText: String
+        ) {
+            postFullScreenAlarmNotification(
+                context = context,
+                classId = classId,
+                classTitle = classTitle,
+                joinUrl = joinUrl,
+                startTimeMillis = startTimeMillis,
+                endTimeMillis = endTimeMillis,
+                isManualMode = isManualMode,
+                messageText = messageText
+            )
+        }
+
+        fun cancelAlarmAlert(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(ALERT_NOTIFICATION_ID)
             }
         }
 
@@ -251,7 +481,11 @@ class ClassAssistantService : Service() {
             val intent = Intent(context, ClassAssistantService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            val started = runCatching { context.startService(intent) }.isSuccess
+            if (!started) {
+                _activeState.value = ActiveSessionState(isRunning = false)
+                _stopSignal.value = System.currentTimeMillis()
+            }
         }
 
         fun updateStatus(
@@ -267,7 +501,7 @@ class ClassAssistantService : Service() {
                 if (greetingSent != null) putExtra(EXTRA_GREETING_SENT, greetingSent)
                 if (closingSent != null) putExtra(EXTRA_CLOSING_SENT, closingSent)
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }

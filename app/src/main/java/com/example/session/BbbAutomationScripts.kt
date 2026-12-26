@@ -364,10 +364,16 @@ object BbbAutomationScripts {
               }
             });
           }
-          var observer = new MutationObserver(function() { emitMessages(); });
-          observer.observe(document.body, { childList: true, subtree: true });
-          emitMessages();
-          return 'installed';
+          try {
+            if (!document.body) return 'no_body';
+            var observer = new MutationObserver(function() { emitMessages(); });
+            observer.observe(document.body, { childList: true, subtree: true });
+            emitMessages();
+            return 'installed';
+          } catch (e) {
+            window.__uiLmsChatObserverInstalled = false;
+            return 'error';
+          }
         })();
     """.trimIndent()
 

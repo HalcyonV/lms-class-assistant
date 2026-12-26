@@ -80,6 +80,8 @@ import com.example.domain.PersianTextUtils
 import com.example.domain.ScheduledAlarmEntry
 import com.example.domain.SchedulerSnapshot
 import com.example.domain.SessionStatus
+import com.example.scheduler.WakeTestSnapshot
+import com.example.scheduler.WakeTestStatus
 import com.example.ui.theme.SuccessContainer
 import com.example.ui.theme.SuccessGreen
 import kotlinx.coroutines.delay
@@ -100,8 +102,12 @@ fun ScheduleScreen(
     onRequestNotificationPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onOpenFullScreenIntentSettings: () -> Unit = {},
     onJoinSessionClick: (ClassSession) -> Unit,
     onOpenTestRoomClick: () -> Unit,
+    wakeTestSnapshot: WakeTestSnapshot = WakeTestSnapshot(),
+    onScheduleWakeUpTest: () -> Unit = {},
+    onCancelWakeUpTest: () -> Unit = {},
     onToggleSessionAutoJoin: (ClassSession, Boolean) -> Unit = { _, _ -> },
     onViewLogsClick: () -> Unit = {}
 ) {
@@ -121,7 +127,8 @@ fun ScheduleScreen(
     }
     val hasMissingPermission = !schedulerSnapshot.notificationsGranted ||
         !schedulerSnapshot.exactAlarmGranted ||
-        !schedulerSnapshot.batteryUnrestricted
+        !schedulerSnapshot.batteryUnrestricted ||
+        !schedulerSnapshot.fullScreenIntentGranted
 
     LazyColumn(
         modifier = Modifier
@@ -202,6 +209,20 @@ fun ScheduleScreen(
             }
         }
 
+        // Dedicated 2-minute exact-alarm wake-up test card (same pipeline as real classes)
+        item {
+            WakeUpTestCard(
+                snapshot = wakeTestSnapshot,
+                fullScreenIntentGranted = schedulerSnapshot.fullScreenIntentGranted,
+                exactAlarmGranted = schedulerSnapshot.exactAlarmGranted,
+                onOpenFullScreenIntent = onOpenFullScreenIntentSettings,
+                onOpenExactAlarm = onOpenExactAlarmSettings,
+                onSchedule = onScheduleWakeUpTest,
+                onCancel = onCancelWakeUpTest,
+                onViewLogs = onViewLogsClick
+            )
+        }
+
         // Show missing permissions warning ONLY when logged in with actual scheduled classes in FULL_AUTO mode
         if (sessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
             item {
@@ -209,7 +230,8 @@ fun ScheduleScreen(
                     snapshot = schedulerSnapshot,
                     onRequestNotifications = onRequestNotificationPermission,
                     onOpenExactAlarm = onOpenExactAlarmSettings,
-                    onOpenBattery = onOpenBatterySettings
+                    onOpenBattery = onOpenBatterySettings,
+                    onOpenFullScreenIntent = onOpenFullScreenIntentSettings
                 )
             }
         }
@@ -571,7 +593,8 @@ private fun MissingPermissionsCard(
     snapshot: SchedulerSnapshot,
     onRequestNotifications: () -> Unit,
     onOpenExactAlarm: () -> Unit,
-    onOpenBattery: () -> Unit
+    onOpenBattery: () -> Unit,
+    onOpenFullScreenIntent: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -600,6 +623,13 @@ private fun MissingPermissionsCard(
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
             }
+            if (!snapshot.fullScreenIntentGranted) {
+                Text(
+                    text = "برای باز شدن خودکار صفحه جلسه روی صفحه قفل بدون لمس اعلان، «نمایش تمام‌صفحه روی قفل» را فعال کنید.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -612,6 +642,16 @@ private fun MissingPermissionsCard(
                         Icon(Icons.Filled.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("آلارم دقیق")
+                    }
+                }
+                if (!snapshot.fullScreenIntentGranted) {
+                    Button(
+                        onClick = onOpenFullScreenIntent,
+                        modifier = Modifier.testTag("grant_full_screen_intent_button")
+                    ) {
+                        Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("نمایش تمام‌صفحه")
                     }
                 }
                 if (!snapshot.notificationsGranted) {
@@ -973,6 +1013,247 @@ private fun TinySentBadge(label: String) {
                 style = MaterialTheme.typography.labelSmall,
                 color = SuccessGreen
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WakeUpTestCard(
+    snapshot: WakeTestSnapshot,
+    fullScreenIntentGranted: Boolean,
+    exactAlarmGranted: Boolean,
+    onOpenFullScreenIntent: () -> Unit,
+    onOpenExactAlarm: () -> Unit,
+    onSchedule: () -> Unit,
+    onCancel: () -> Unit,
+    onViewLogs: () -> Unit
+) {
+    var tickNow by remember(snapshot.status, snapshot.triggerAtMillis) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(snapshot.status, snapshot.triggerAtMillis) {
+        if (snapshot.status == WakeTestStatus.SCHEDULED) {
+            while (true) {
+                delay(1_000L)
+                tickNow = System.currentTimeMillis()
+            }
+        }
+    }
+
+    val containerColor = when (snapshot.status) {
+        WakeTestStatus.SUCCEEDED -> SuccessContainer
+        WakeTestStatus.FAILED -> MaterialTheme.colorScheme.errorContainer
+        WakeTestStatus.SCHEDULED, WakeTestStatus.FIRED -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        else -> MaterialTheme.colorScheme.surface
+    }
+    val contentColor = when (snapshot.status) {
+        WakeTestStatus.SUCCEEDED -> SuccessGreen
+        WakeTestStatus.FAILED -> MaterialTheme.colorScheme.onErrorContainer
+        WakeTestStatus.SCHEDULED, WakeTestStatus.FIRED -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val statusBadgeText = when (snapshot.status) {
+        WakeTestStatus.IDLE -> "آماده"
+        WakeTestStatus.SCHEDULED -> if (snapshot.isExact) "زمان‌بندی دقیق" else "زمان‌بندی تقریبی"
+        WakeTestStatus.FIRED -> "در حال اجرا"
+        WakeTestStatus.SUCCEEDED -> "موفق"
+        WakeTestStatus.FAILED -> "ناموفق"
+        WakeTestStatus.CANCELLED -> "لغو شد"
+    }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("wake_up_test_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = when (snapshot.status) {
+                            WakeTestStatus.SUCCEEDED -> Icons.Filled.CheckCircle
+                            WakeTestStatus.FAILED -> Icons.Filled.ErrorOutline
+                            WakeTestStatus.CANCELLED -> Icons.Filled.AlarmOff
+                            else -> Icons.Filled.Alarm
+                        },
+                        contentDescription = null,
+                        tint = if (snapshot.status == WakeTestStatus.IDLE) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            contentColor
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "تست بیدار شدن",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = contentColor
+                    )
+                }
+                if (snapshot.status != WakeTestStatus.IDLE) {
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = contentColor.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = statusBadgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = contentColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
+            if (snapshot.status == WakeTestStatus.SCHEDULED && snapshot.triggerAtMillis > 0L) {
+                val remainingMs = (snapshot.triggerAtMillis - tickNow).coerceAtLeast(0L)
+                val totalSec = (remainingMs / 1000L).toInt()
+                val min = totalSec / 60
+                val sec = totalSec % 60
+                val countdownFa = PersianTextUtils.toPersianDigits(
+                    String.format(java.util.Locale.US, "%02d:%02d", min, sec)
+                )
+                val targetTimeFa = PersianTextUtils.formatTehranTime(snapshot.triggerAtMillis)
+                Text(
+                    text = if (remainingMs > 0L) {
+                        "اجرا در ساعت $targetTimeFa • باقی‌مانده: $countdownFa"
+                    } else {
+                        "زمان اجرا فرا رسیده؛ منتظر فعال شدن آلارم..."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = contentColor,
+                    modifier = Modifier.testTag("wake_test_countdown_text")
+                )
+                if (!snapshot.isExact) {
+                    Text(
+                        text = "هشدار: مجوز آلارم دقیق فعال نیست و زمان اجرا ممکن است تقریبی باشد.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            } else {
+                Text(
+                    text = snapshot.detailFa.ifBlank {
+                        "۲ دقیقه دیگر با همان مسیر آلارم دقیق کلاس‌ها گوشی بیدار می‌شود، وارد جلسه تست LMS می‌شود، صوت تنها شنونده وصل می‌شود، جزئیات جلسه بسته می‌شود و سلام ارسال می‌شود."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (snapshot.status == WakeTestStatus.IDLE || snapshot.status == WakeTestStatus.CANCELLED) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        contentColor
+                    }
+                )
+            }
+
+            if (!fullScreenIntentGranted || !exactAlarmGranted) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("برای بیدار شدن و باز شدن خودکار روی قفل گوشی بدون لمس نوتیف، ")
+                                if (!fullScreenIntentGranted && !exactAlarmGranted) {
+                                    append("«آلارم دقیق» و «نمایش تمام‌صفحه روی قفل»")
+                                } else if (!fullScreenIntentGranted) {
+                                    append("«نمایش تمام‌صفحه روی قفل»")
+                                } else {
+                                    append("«آلارم دقیق»")
+                                }
+                                append(" را فعال کنید.")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (!fullScreenIntentGranted) {
+                                OutlinedButton(
+                                    onClick = onOpenFullScreenIntent,
+                                    modifier = Modifier.testTag("wake_test_enable_fullscreen_button")
+                                ) {
+                                    Text("فعال‌سازی نمایش تمام‌صفحه")
+                                }
+                            }
+                            if (!exactAlarmGranted) {
+                                OutlinedButton(
+                                    onClick = onOpenExactAlarm,
+                                    modifier = Modifier.testTag("wake_test_enable_exact_alarm_button")
+                                ) {
+                                    Text("فعال‌سازی آلارم دقیق")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (snapshot.status == WakeTestStatus.SCHEDULED) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        modifier = Modifier.testTag("cancel_wake_test_button")
+                    ) {
+                        Icon(Icons.Filled.AlarmOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("لغو تست")
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onSchedule,
+                        modifier = Modifier.testTag("schedule_wake_test_button")
+                    ) {
+                        Icon(Icons.Filled.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            when (snapshot.status) {
+                                WakeTestStatus.FAILED -> "تلاش مجدد تست"
+                                WakeTestStatus.SUCCEEDED -> "تست دوباره"
+                                else -> "تست بیدار شدن"
+                            }
+                        )
+                    }
+                }
+
+                if (snapshot.status != WakeTestStatus.IDLE) {
+                    TextButton(
+                        onClick = onViewLogs,
+                        modifier = Modifier.testTag("wake_test_view_logs_button")
+                    ) {
+                        Text("مشاهده گزارش")
+                    }
+                }
+            }
         }
     }
 }

@@ -55,7 +55,8 @@ class AppContainer(private val context: Context) {
             is LmsSyncResult.Success -> {
                 repository.saveSyncedSessions(result.sessions)
                 settingsStore.setLastSyncMillis(System.currentTimeMillis())
-                val summary = ClassScheduler.scheduleAllUpcoming(context, result.sessions, settings.autoJoinEnabled)
+                val persistedSessions = repository.getLiveSessions()
+                val summary = ClassScheduler.scheduleAllUpcoming(context, persistedSessions, settings.autoJoinEnabled)
                 recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
