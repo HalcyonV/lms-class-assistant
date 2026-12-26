@@ -1,5 +1,8 @@
 name: Build APK
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main]
@@ -23,6 +26,16 @@ jobs:
             -storepass android -keypass android -alias androiddebugkey \
             -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
+      - name: Save keystore for stable signing
+        run: |
+          if ! git ls-files --error-unmatch debug.keystore >/dev/null 2>&1; then
+            git config user.name "github-actions"
+            git config user.email "github-actions@github.com"
+            git add -f debug.keystore
+            git commit -m "Save debug keystore for stable signing"
+            git push
+          fi
+
       - name: Build debug APK
         run: bash ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
@@ -31,3 +44,11 @@ jobs:
           name: lms-assistant-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          cp "$APK" lms-assistant.apk
+          gh release create v1.0.0 lms-assistant.apk --title "دستیار کلاس LMS v1.0.0" --notes "اپ اندروید دستیار کلاس LMS دانشگاه اصفهان — ورود خودکار به کلاس، سلام اول کلاس و خسته نباشید آخر کلاس. دانلود مستقیم APK از همین صفحه." || gh release upload v1.0.0 lms-assistant.apk --clobber
