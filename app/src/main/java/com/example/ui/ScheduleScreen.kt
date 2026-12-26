@@ -1,0 +1,978 @@
+package com.example.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.AlarmOff
+import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.domain.AppSettings
+import com.example.domain.ClassSession
+import com.example.domain.OperationMode
+import com.example.domain.PersianTextUtils
+import com.example.domain.ScheduledAlarmEntry
+import com.example.domain.SchedulerSnapshot
+import com.example.domain.SessionStatus
+import com.example.ui.theme.SuccessContainer
+import com.example.ui.theme.SuccessGreen
+import kotlinx.coroutines.delay
+
+@Composable
+fun ScheduleScreen(
+    sessions: List<ClassSession>,
+    settings: AppSettings,
+    schedulerSnapshot: SchedulerSnapshot,
+    hasCredentials: Boolean,
+    maskedUsername: String?,
+    syncState: SyncBannerState,
+    onLoginClick: () -> Unit,
+    onWebViewLoginClick: () -> Unit,
+    onRefreshClick: () -> Unit,
+    onToggleOperationMode: () -> Unit,
+    onRescheduleClick: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onJoinSessionClick: (ClassSession) -> Unit,
+    onOpenTestRoomClick: () -> Unit,
+    onToggleSessionAutoJoin: (ClassSession, Boolean) -> Unit = { _, _ -> },
+    onViewLogsClick: () -> Unit = {}
+) {
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
+    val nextClass = remember(sessions, nowMillis) {
+        sessions.firstOrNull {
+            val effectiveEnd = if (it.endTimeMillis > 0L) it.endTimeMillis else it.startTimeMillis + 3 * 60 * 60_000L
+            effectiveEnd > nowMillis
+        }
+    }
+    val hasMissingPermission = !schedulerSnapshot.notificationsGranted ||
+        !schedulerSnapshot.exactAlarmGranted ||
+        !schedulerSnapshot.batteryUnrestricted
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("schedule_screen_list"),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            HeroNextStepCard(
+                nowMillis = nowMillis,
+                nextClass = nextClass,
+                nextAlarm = nextClass?.let { schedulerSnapshot.entries[it.id] },
+                autoJoinEnabled = settings.autoJoinEnabled,
+                hasCredentials = hasCredentials,
+                maskedUsername = maskedUsername,
+                isSyncing = syncState is SyncBannerState.Syncing,
+                onRefreshClick = onRefreshClick,
+                onLoginClick = onLoginClick,
+                onJoinNextClick = { nextClass?.let(onJoinSessionClick) }
+            )
+        }
+
+        // Sync status / error banner
+        item {
+            AnimatedVisibility(visible = syncState !is SyncBannerState.Idle) {
+                SyncStatusBanner(
+                    state = syncState,
+                    onWebViewLoginClick = onWebViewLoginClick,
+                    onViewLogsClick = onViewLogsClick,
+                    onRetryClick = onRefreshClick
+                )
+            }
+        }
+
+        // Before login: keep the home screen ultra-simple with just the single LMS login hero card
+        if (!hasCredentials) {
+            item { Spacer(modifier = Modifier.height(8.dp)) }
+            return@LazyColumn
+        }
+
+        // After login: clear interactive mode switcher + official testroom button
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onToggleOperationMode,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.testTag("home_mode_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = if (settings.autoJoinEnabled) Icons.Filled.Alarm else Icons.Filled.AlarmOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (settings.autoJoinEnabled) "حالت: خودکار" else "حالت: دستی")
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Filled.SwapHoriz,
+                        contentDescription = "تغییر حالت",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onOpenTestRoomClick,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier.testTag("open_real_testroom_button")
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("جلسه تست LMS")
+                }
+            }
+        }
+
+        // Show missing permissions warning ONLY when logged in with actual scheduled classes in FULL_AUTO mode
+        if (sessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
+            item {
+                MissingPermissionsCard(
+                    snapshot = schedulerSnapshot,
+                    onRequestNotifications = onRequestNotificationPermission,
+                    onOpenExactAlarm = onOpenExactAlarmSettings,
+                    onOpenBattery = onOpenBatterySettings
+                )
+            }
+        }
+
+        // Section header
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "کلاس‌ها",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    if (sessions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = PersianTextUtils.toPersianDigits(sessions.size.toString()),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    if (settings.lastSyncMillis > 0L) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = PersianTextUtils.formatTehranTime(settings.lastSyncMillis),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                if (sessions.isNotEmpty() && settings.autoJoinEnabled) {
+                    TextButton(
+                        onClick = onRescheduleClick,
+                        modifier = Modifier.testTag("reschedule_alarms_button")
+                    ) {
+                        Icon(Icons.Filled.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("تنظیم آلارم")
+                    }
+                }
+            }
+        }
+
+        if (sessions.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CalendarMonth,
+                                contentDescription = "برنامه خالی",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Text(
+                            text = "برنامه‌ای دریافت نشده",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Button(
+                            onClick = onRefreshClick,
+                            enabled = syncState !is SyncBannerState.Syncing,
+                            modifier = Modifier.testTag("empty_refresh_button")
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("دریافت برنامه")
+                        }
+                    }
+                }
+            }
+        } else {
+            items(sessions, key = { it.id }) { session ->
+                ClassSessionCard(
+                    session = session,
+                    nowMillis = nowMillis,
+                    alarmEntry = schedulerSnapshot.entries[session.id],
+                    autoJoinEnabled = settings.autoJoinEnabled,
+                    actionLabel = if (settings.operationMode == OperationMode.MANUAL_AUTO_CHAT) {
+                        "ورود دستی"
+                    } else {
+                        "ورود"
+                    },
+                    onJoinClick = { onJoinSessionClick(session) },
+                    onToggleAutoJoin = { enabled -> onToggleSessionAutoJoin(session, enabled) }
+                )
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(8.dp)) }
+    }
+}
+
+@Composable
+private fun HeroNextStepCard(
+    nowMillis: Long,
+    nextClass: ClassSession?,
+    nextAlarm: ScheduledAlarmEntry?,
+    autoJoinEnabled: Boolean,
+    hasCredentials: Boolean,
+    maskedUsername: String?,
+    isSyncing: Boolean,
+    onRefreshClick: () -> Unit,
+    onLoginClick: () -> Unit,
+    onJoinNextClick: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Image(
+                painter = painterResource(id = R.drawable.hero_isfahan_campus_1798233161050),
+                contentDescription = "دانشگاه اصفهان",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+                alpha = 0.22f
+            )
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.76f),
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.95f)
+                            )
+                        )
+                    )
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "دستیار کلاس LMS",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        // Clean RTL date + explicit LTR clock pill so bidi never scrambles
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = PersianTextUtils.formatTehranJalaliDate(nowMillis),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(99.dp),
+                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)
+                            ) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Text(
+                                        text = PersianTextUtils.formatTehranTime(nowMillis),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasCredentials) {
+                        FilledTonalButton(
+                            onClick = onRefreshClick,
+                            enabled = !isSyncing,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.2f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.testTag("refresh_schedule_button")
+                        ) {
+                            if (isSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("تازه‌سازی")
+                        }
+                    }
+                }
+
+                // Single unmistakable next-step card inside Hero
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.15f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                !hasCredentials -> Icons.Filled.Lock
+                                nextClass != null -> Icons.Filled.AccessTime
+                                else -> Icons.Filled.CheckCircle
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            when {
+                                !hasCredentials -> {
+                                    Text(
+                                        text = "قدم بعدی: ورود به حساب",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                }
+                                nextClass != null -> {
+                                    Text(
+                                        text = nextClass.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val delta = nextClass.startTimeMillis - nowMillis
+                                    val statusText = if (delta <= 0L) {
+                                        "در حال برگزاری"
+                                    } else {
+                                        "تا شروع ${PersianTextUtils.formatDurationRemaining(delta)}"
+                                    }
+                                    val alarmPart = when {
+                                        !autoJoinEnabled -> ""
+                                        !nextClass.autoJoinEnabled -> " • ورود خودکار خاموش"
+                                        nextAlarm != null -> " • آلارم ${PersianTextUtils.formatTehranTime(nextAlarm.triggerAtMillis)}"
+                                        else -> ""
+                                    }
+                                    Text(
+                                        text = "$statusText$alarmPart",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+                                    )
+                                }
+                                else -> {
+                                    Text(
+                                        text = maskedUsername ?: "حساب متصل",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Text(
+                                        text = "قدم بعدی: دریافت برنامه",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.88f)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!hasCredentials) {
+                            FilledTonalButton(
+                                onClick = onLoginClick,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.onPrimary,
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("hero_login_button")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Login,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("ورود به LMS")
+                            }
+                        } else if (nextClass != null) {
+                            FilledTonalButton(
+                                onClick = onJoinNextClick,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.onPrimary,
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("hero_join_next_button")
+                            ) {
+                                Text("ورود")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MissingPermissionsCard(
+    snapshot: SchedulerSnapshot,
+    onRequestNotifications: () -> Unit,
+    onOpenExactAlarm: () -> Unit,
+    onOpenBattery: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("missing_permissions_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.WarningAmber,
+                    contentDescription = "مجوزهای لازم",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "مجوزهای لازم برای ورود خودکار",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (!snapshot.exactAlarmGranted) {
+                    Button(
+                        onClick = onOpenExactAlarm,
+                        modifier = Modifier.testTag("grant_exact_alarm_button")
+                    ) {
+                        Icon(Icons.Filled.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("آلارم دقیق")
+                    }
+                }
+                if (!snapshot.notificationsGranted) {
+                    FilledTonalButton(
+                        onClick = onRequestNotifications,
+                        modifier = Modifier.testTag("grant_notifications_button")
+                    ) {
+                        Icon(Icons.Filled.Notifications, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("اعلان‌ها")
+                    }
+                }
+                if (!snapshot.batteryUnrestricted) {
+                    OutlinedButton(
+                        onClick = onOpenBattery,
+                        modifier = Modifier.testTag("open_battery_settings_button")
+                    ) {
+                        Icon(Icons.Filled.BatterySaver, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("باتری")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncStatusBanner(
+    state: SyncBannerState,
+    onWebViewLoginClick: () -> Unit,
+    onViewLogsClick: () -> Unit,
+    onRetryClick: () -> Unit
+) {
+    val bg: Color
+    val fg: Color
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+    var stepLabel: String? = null
+    val message: String
+    var showActions = false
+    var showViewReport = false
+
+    when (state) {
+        is SyncBannerState.Idle -> return
+        is SyncBannerState.Syncing -> {
+            bg = MaterialTheme.colorScheme.primaryContainer
+            fg = MaterialTheme.colorScheme.onPrimaryContainer
+            icon = Icons.Filled.Refresh
+            message = "در حال دریافت برنامه..."
+        }
+        is SyncBannerState.Success -> {
+            bg = SuccessContainer
+            fg = SuccessGreen
+            icon = Icons.Filled.CheckCircle
+            message = state.messageFa
+        }
+        is SyncBannerState.Error -> {
+            bg = MaterialTheme.colorScheme.errorContainer
+            fg = MaterialTheme.colorScheme.onErrorContainer
+            icon = Icons.Filled.ErrorOutline
+            stepLabel = state.stepFa
+            message = state.messageFa
+            showActions = true
+            showViewReport = state.suggestViewReport
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = bg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sync_status_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    if (!stepLabel.isNullOrBlank()) {
+                        Text(
+                            text = stepLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = fg
+                        )
+                    }
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = fg
+                    )
+                }
+            }
+            if (showActions) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showViewReport) {
+                        Button(
+                            onClick = onViewLogsClick,
+                            modifier = Modifier.testTag("banner_view_report_button")
+                        ) {
+                            Text("مشاهده گزارش")
+                        }
+                    } else {
+                        Button(
+                            onClick = onWebViewLoginClick,
+                            modifier = Modifier.testTag("banner_webview_login_button")
+                        ) {
+                            Text("ورود از صفحه LMS")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRetryClick,
+                        modifier = Modifier.testTag("banner_retry_button")
+                    ) {
+                        Text("تلاش مجدد")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ClassSessionCard(
+    session: ClassSession,
+    nowMillis: Long,
+    onJoinClick: () -> Unit,
+    alarmEntry: ScheduledAlarmEntry? = null,
+    autoJoinEnabled: Boolean = true,
+    actionLabel: String = "ورود",
+    onToggleAutoJoin: (Boolean) -> Unit = {}
+) {
+    val effectiveEnd = if (session.endTimeMillis > 0L) session.endTimeMillis else session.startTimeMillis + 3 * 60 * 60_000L
+    val isLiveNow = nowMillis in session.startTimeMillis..effectiveEnd
+    val isPast = nowMillis > effectiveEnd
+    val timeRangeText = if (session.endTimeMillis > 0L) {
+        "${PersianTextUtils.formatTehranTime(session.startTimeMillis)} تا ${PersianTextUtils.formatTehranTime(session.endTimeMillis)}"
+    } else {
+        "ساعت ${PersianTextUtils.formatTehranTime(session.startTimeMillis)} • پایان نامشخص"
+    }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isLiveNow) 3.dp else 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("class_session_card_${session.id}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = session.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "${session.sourceDateLabel.ifBlank { PersianTextUtils.formatTehranJalaliDate(session.startTimeMillis) }} • $timeRangeText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                StatusBadge(
+                    label = when {
+                        isLiveNow -> "در حال برگزاری"
+                        isPast -> "پایان یافته"
+                        else -> session.status.labelFa
+                    },
+                    isHighlighted = isLiveNow || session.status == SessionStatus.ACTIVE_LISTENING,
+                    isAmber = false
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val (chipBg, chipFg, chipText, chipIcon) = when {
+                        isPast -> Quad(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            "گذشته",
+                            Icons.Filled.AlarmOff
+                        )
+                        !autoJoinEnabled -> Quad(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            "دستی",
+                            Icons.Filled.AlarmOff
+                        )
+                        !session.autoJoinEnabled -> Quad(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            "غیرفعال",
+                            Icons.Filled.AlarmOff
+                        )
+                        alarmEntry != null && alarmEntry.isExact -> Quad(
+                            SuccessContainer,
+                            SuccessGreen,
+                            "آلارم ${PersianTextUtils.formatTehranTime(alarmEntry.triggerAtMillis)}",
+                            Icons.Filled.Alarm
+                        )
+                        alarmEntry != null -> Quad(
+                            MaterialTheme.colorScheme.secondaryContainer,
+                            MaterialTheme.colorScheme.onSecondaryContainer,
+                            "تقریبی ${PersianTextUtils.formatTehranTime(alarmEntry.triggerAtMillis)}",
+                            Icons.Filled.WarningAmber
+                        )
+                        else -> Quad(
+                            MaterialTheme.colorScheme.secondaryContainer,
+                            MaterialTheme.colorScheme.onSecondaryContainer,
+                            "بدون آلارم",
+                            Icons.Filled.AlarmOff
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = chipBg) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(chipIcon, contentDescription = null, tint = chipFg, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = chipText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = chipFg
+                            )
+                        }
+                    }
+
+                    if (session.greetingSent) {
+                        TinySentBadge("سلام")
+                    }
+                    if (session.closingSent) {
+                        TinySentBadge("خسته نباشید")
+                    }
+                }
+
+                Spacer(Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onJoinClick,
+                    modifier = Modifier.testTag("join_session_button_${session.id}")
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(actionLabel)
+                }
+            }
+
+            if (!isPast) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = autoJoinEnabled) {
+                            onToggleAutoJoin(!session.autoJoinEnabled)
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = session.autoJoinEnabled,
+                        enabled = autoJoinEnabled,
+                        onCheckedChange = { checked -> onToggleAutoJoin(checked) },
+                        modifier = Modifier.testTag("auto_join_checkbox_${session.id}")
+                    )
+                    Text(
+                        text = if (autoJoinEnabled) "ورود خودکار" else "ورود خودکار (در تنظیمات خاموش است)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = if (autoJoinEnabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+@Composable
+private fun StatusBadge(
+    label: String,
+    isHighlighted: Boolean,
+    isAmber: Boolean
+) {
+    val bg = when {
+        isAmber -> MaterialTheme.colorScheme.secondaryContainer
+        isHighlighted -> SuccessContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val fg = when {
+        isAmber -> MaterialTheme.colorScheme.onSecondaryContainer
+        isHighlighted -> SuccessGreen
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    Surface(
+        shape = RoundedCornerShape(99.dp),
+        color = bg
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun TinySentBadge(label: String) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = SuccessContainer
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Check,
+                contentDescription = null,
+                tint = SuccessGreen,
+                modifier = Modifier.size(12.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = SuccessGreen
+            )
+        }
+    }
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="lms_secure_vault.xml" />
+    <exclude domain="sharedpref" path="lms_session_prefs.xml" />
+    <exclude domain="database" path="lms_assistant.db" />
+</full-backup-content>

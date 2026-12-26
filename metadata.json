@@ -1,0 +1,6 @@
+{
+  "name": "دستیار کلاس LMS",
+  "description": "دستیار حضور فقط‌شنونده در کلاس‌های آنلاین دانشگاه اصفهان (lms3.ui.ac.ir) با رمزنگاری محلی، پیام‌های خودکار سلام و خسته نباشید و حالت آزمایشی امن (Dry-Run).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

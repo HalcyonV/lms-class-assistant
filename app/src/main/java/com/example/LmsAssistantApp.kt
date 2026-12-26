@@ -1,0 +1,157 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import com.example.data.AppDatabase
+import com.example.data.KeystoreCredentialVault
+import com.example.data.LocalRepository
+import com.example.data.SettingsStore
+import com.example.domain.DiagnosticSnapshot
+import com.example.domain.LogCategory
+import com.example.network.LmsSessionClient
+import com.example.network.LmsSyncResult
+import com.example.scheduler.ClassScheduler
+import com.example.service.ClassAssistantService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class AppContainer(private val context: Context) {
+    val database: AppDatabase by lazy { AppDatabase.getInstance(context) }
+    val repository: LocalRepository by lazy { LocalRepository(database) }
+    val credentialVault: KeystoreCredentialVault by lazy { KeystoreCredentialVault(context) }
+    val settingsStore: SettingsStore by lazy { SettingsStore(context) }
+    val lmsClient: LmsSessionClient by lazy { LmsSessionClient() }
+
+    private val diagPrefs by lazy { context.getSharedPreferences("lms_diagnostics", Context.MODE_PRIVATE) }
+    private val _latestDiagnostic = MutableStateFlow(diagPrefs.getString("last_report", null))
+    val latestDiagnosticText: StateFlow<String?> = _latestDiagnostic.asStateFlow()
+
+    fun recordDiagnostic(snapshot: DiagnosticSnapshot) {
+        val text = snapshot.buildCopyableText()
+        diagPrefs.edit().putString("last_report", text).apply()
+        _latestDiagnostic.value = text
+    }
+
+    fun clearDiagnostic() {
+        diagPrefs.edit().remove("last_report").apply()
+        _latestDiagnostic.value = null
+    }
+
+    suspend fun syncScheduleSilently(): Boolean {
+        val creds = credentialVault.load()
+        val settings = settingsStore.getCurrent()
+        val result = lmsClient.fetchAndParseCalendar(
+            username = creds?.username,
+            password = creds?.password,
+            parserConfig = settings.parserConfig,
+            extraBbbHost = settings.extraBbbHost
+        )
+        return when (result) {
+            is LmsSyncResult.Success -> {
+                repository.saveSyncedSessions(result.sessions)
+                settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                val summary = ClassScheduler.scheduleAllUpcoming(context, result.sessions, settings.autoJoinEnabled)
+                recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = "همگام‌سازی پس‌زمینه",
+                        loginResultFa = if (result.loggedInAutomatically) "موفق (خودکار)" else "نشست فعال",
+                        userDisplayName = result.loggedInUserName.orEmpty(),
+                        extractedCount = result.sessions.size,
+                        dayHeadersCount = result.dayHeadersFound,
+                        emptyDaysCount = result.emptyDaysFound,
+                        entryUrls = result.sessions.map { it.joinUrl }
+                    )
+                )
+                repository.log(
+                    LogCategory.SCHEDULE,
+                    "${result.sessions.size} کلاس از تقویم LMS دریافت شد (${summary.exactCount} آلارم دقیق، ${summary.inexactCount} تقریبی)."
+                )
+                true
+            }
+            is LmsSyncResult.AuthError -> {
+                recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = result.stepFa,
+                        loginResultFa = "ناموفق",
+                        errorDetail = result.messageFa
+                    )
+                )
+                repository.log(LogCategory.AUTH, "مرحله «${result.stepFa}»: ${result.messageFa}")
+                false
+            }
+            is LmsSyncResult.NeedsInteractiveLogin -> {
+                recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = result.stepFa,
+                        loginResultFa = "نیاز به ورود دستی",
+                        errorDetail = result.messageFa
+                    )
+                )
+                repository.log(LogCategory.AUTH, "مرحله «${result.stepFa}»: ${result.messageFa}")
+                false
+            }
+            is LmsSyncResult.NetworkError -> {
+                recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = result.stepFa,
+                        loginResultFa = "خطای شبکه",
+                        errorDetail = result.messageFa
+                    )
+                )
+                repository.log(LogCategory.ERROR, "مرحله «${result.stepFa}»: ${result.messageFa}")
+                false
+            }
+            is LmsSyncResult.ParseError -> {
+                recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = result.stepFa,
+                        loginResultFa = "انجام شد",
+                        errorDetail = "${result.messageFa} | ${result.diagnosticSummary}"
+                    )
+                )
+                repository.log(LogCategory.ERROR, "مرحله «${result.stepFa}»: ${result.messageFa} | ${result.diagnosticSummary}")
+                false
+            }
+        }
+    }
+}
+
+class LmsAssistantApp : Application() {
+    lateinit var container: AppContainer
+        private set
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+        ClassAssistantService.ensureNotificationChannel(this)
+        appScope.launch {
+            container.repository.purgeInvalidLiveSessions()
+            val settings = container.settingsStore.getCurrent()
+            ClassScheduler.refreshSnapshot(this@LmsAssistantApp, settings.autoJoinEnabled)
+        }
+    }
+
+    fun rescheduleFromStorage(onComplete: () -> Unit = {}) {
+        appScope.launch {
+            try {
+                val settings = container.settingsStore.getCurrent()
+                val sessions = container.repository.getLiveSessions()
+                ClassScheduler.scheduleAllUpcoming(this@LmsAssistantApp, sessions, settings.autoJoinEnabled)
+            } finally {
+                onComplete()
+            }
+        }
+    }
+}
