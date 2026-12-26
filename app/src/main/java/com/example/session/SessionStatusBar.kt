@@ -432,6 +432,63 @@ fun SessionErrorOverlay(
 }
 
 @Composable
+fun SessionCompletedOverlay(
+    reasonText: String
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SuccessContainer.copy(alpha = 0.45f))
+            .padding(24.dp)
+            .testTag("session_completed_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            tonalElevation = 4.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = "پایان کلاس",
+                    tint = SuccessGreen,
+                    modifier = Modifier.size(48.dp)
+                )
+                Text(
+                    text = "کلاس به پایان رسید",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = SuccessGreen,
+                    textAlign = TextAlign.Center
+                )
+                if (reasonText.isNotBlank()) {
+                    Text(
+                        text = reasonText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Text(
+                    text = "در حال بستن صفحه جلسه...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun SessionQuickCommentsBar(
     comments: List<String>,
     chipStatuses: Map<Int, QuickChipStatus>,

@@ -60,6 +60,12 @@ class ClassAssistantService : Service() {
                 stopSessionGracefully()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_COMPLETED -> {
+                val classId = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_ID)
+                val classTitle = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_TITLE)
+                stopSessionCompleted(classId, classTitle)
+                return START_NOT_STICKY
+            }
             ACTION_UPDATE_STATUS -> {
                 val status = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: return START_STICKY
                 val greetingSent = intent.getBooleanExtra(EXTRA_GREETING_SENT, _activeState.value.greetingSent)
@@ -255,6 +261,29 @@ class ClassAssistantService : Service() {
         stopSelf()
     }
 
+    private fun stopSessionCompleted(explicitClassId: String?, explicitClassTitle: String?) {
+        val current = _activeState.value
+        val targetClassId = explicitClassId?.takeIf { it.isNotBlank() } ?: current.classId
+        _activeState.value = ActiveSessionState(isRunning = false)
+        cancelAlarmAlert(this)
+        _stopSignal.value = System.currentTimeMillis()
+
+        if (!targetClassId.isNullOrBlank() && targetClassId != ClassScheduler.WAKE_TEST_CLASS_ID) {
+            serviceScope.launch {
+                val app = applicationContext as? LmsAssistantApp
+                app?.container?.repository?.updateSessionStatus(targetClassId, SessionStatus.COMPLETED)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
     private fun updateNotification(state: ActiveSessionState) {
         if (!state.isRunning) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -313,6 +342,7 @@ class ClassAssistantService : Service() {
         const val ALERT_NOTIFICATION_ID = 4102
         const val ACTION_START_SESSION = "com.example.action.START_SESSION"
         const val ACTION_STOP = "com.example.action.STOP_SESSION"
+        const val ACTION_STOP_COMPLETED = "com.example.action.STOP_COMPLETED"
         const val ACTION_UPDATE_STATUS = "com.example.action.UPDATE_STATUS"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
         const val EXTRA_GREETING_SENT = "extra_greeting_sent"
@@ -480,6 +510,20 @@ class ClassAssistantService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, ClassAssistantService::class.java).apply {
                 action = ACTION_STOP
+            }
+            val started = runCatching { context.startService(intent) }.isSuccess
+            if (!started) {
+                _activeState.value = ActiveSessionState(isRunning = false)
+                _stopSignal.value = System.currentTimeMillis()
+            }
+        }
+
+        fun stopCompleted(context: Context, classId: String, classTitle: String) {
+            cancelAlarmAlert(context)
+            val intent = Intent(context, ClassAssistantService::class.java).apply {
+                action = ACTION_STOP_COMPLETED
+                putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
+                putExtra(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
             }
             val started = runCatching { context.startService(intent) }.isSuccess
             if (!started) {

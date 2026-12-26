@@ -138,6 +138,9 @@ class SessionActivity : ComponentActivity() {
     private var wakeTestModalSawNone = false
     private var wakeTestGreetingSent = false
     private var wakeTestOutcomeRecorded = false
+    private val classEndDetector = ClassEndDetector()
+    private var sessionClosedCleanly = false
+    private val completedReasonState = mutableStateOf<String?>(null)
 
     private fun isWakeTestSession(): Boolean = classId == ClassScheduler.WAKE_TEST_CLASS_ID
 
@@ -189,7 +192,7 @@ class SessionActivity : ComponentActivity() {
         lifecycleScope.launch {
             val initialSignal = ClassAssistantService.stopSignal.value
             ClassAssistantService.stopSignal.collect { signal ->
-                if (signal > initialSignal) {
+                if (signal > initialSignal && !sessionClosedCleanly) {
                     finish()
                 }
             }
@@ -205,6 +208,7 @@ class SessionActivity : ComponentActivity() {
                     val showTopProgress by showTopProgressState
                     val errorText by errorState
                     val errorStep by errorStepState
+                    val completedReason by completedReasonState
                     val readyToLoad by readyToLoadState
                     val currentUrl by currentUrlState
                     val showAudioRetry by showAudioRetryState
@@ -228,13 +232,33 @@ class SessionActivity : ComponentActivity() {
                         while (true) {
                             delay(2_500L)
                             val wv = webViewRef ?: continue
-                            if (errorState.value != null) continue
+                            if (sessionClosedCleanly || errorState.value != null) continue
 
                             val activeUrl = currentUrlState.value.ifBlank { wv.url.orEmpty() }
                             val onBbbByUrl = isBigBlueButtonUrl(activeUrl)
 
                             val inspection = inspectRoom(wv)
                             val nowTick = System.currentTimeMillis()
+                            when (val endState = classEndDetector.evaluate(
+                                inspection = inspection,
+                                currentUrl = activeUrl,
+                                isNetworkOffline = isNetworkOfflineState.value,
+                                nowMillis = nowTick
+                            )) {
+                                is ClassEndState.Confirmed -> {
+                                    completeSessionCleanly(endState.reasonFa)
+                                    continue
+                                }
+                                is ClassEndState.Pending -> {
+                                    showLoadingOverlayState.value = false
+                                    showTopProgressState.value = true
+                                    loadingTitleState.value = "در حال تأیید پایان کلاس..."
+                                    loadingDetailState.value = endState.reasonFa
+                                    continue
+                                }
+                                ClassEndState.NotEntered,
+                                ClassEndState.Active -> Unit
+                            }
                             if (inspection.isWaitingForClass) {
                                 val waitingLabel = SessionUiProgress.buildWaitingEntryLabel(startTimeMillis)
                                 val enteringWaiting = !waitingRoomActive
@@ -399,7 +423,7 @@ class SessionActivity : ComponentActivity() {
                             classTitle = classTitle,
                             isManualMode = isManualMode,
                             progress = progress,
-                            showAudioRetry = showAudioRetry && errorText == null,
+                            showAudioRetry = showAudioRetry && errorText == null && completedReason == null,
                             onRetryAudio = { retryListenOnlyAudioNow() },
                             onStop = {
                                 ClassAssistantService.stop(this@SessionActivity)
@@ -407,7 +431,7 @@ class SessionActivity : ComponentActivity() {
                             }
                         )
 
-                        if (isNetworkOffline) {
+                        if (isNetworkOffline && completedReason == null) {
                             Surface(
                                 color = MaterialTheme.colorScheme.secondaryContainer,
                                 modifier = Modifier.fillMaxWidth()
@@ -421,7 +445,11 @@ class SessionActivity : ComponentActivity() {
                             }
                         }
 
-                        if (errorText != null) {
+                        if (completedReason != null) {
+                            SessionCompletedOverlay(
+                                reasonText = completedReason.orEmpty()
+                            )
+                        } else if (errorText != null) {
                             SessionErrorOverlay(
                                 errorStep = errorStep,
                                 errorMessage = errorText.orEmpty(),
@@ -540,6 +568,9 @@ class SessionActivity : ComponentActivity() {
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
         triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
+        classEndDetector.reset()
+        sessionClosedCleanly = false
+        completedReasonState.value = null
         pendingAutoMessages.clear()
         val app = application as LmsAssistantApp
         lifecycleScope.launch {
@@ -549,6 +580,7 @@ class SessionActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isWakeTestSession() &&
+            !sessionClosedCleanly &&
             !wakeTestOutcomeRecorded &&
             ClassScheduler.wakeTestFlow.value.status == WakeTestStatus.FIRED
         ) {
@@ -876,6 +908,9 @@ class SessionActivity : ComponentActivity() {
     }
 
     private fun sendAutoMessageWithPanelOpen(decision: MessageDecision.Send) {
+        if (sessionClosedCleanly || classEndDetector.isConfirmed()) {
+            return
+        }
         val wv = webViewRef
         if (wv == null) {
             triggerEngine?.rollbackUnsent(decision.kind)
@@ -895,7 +930,9 @@ class SessionActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             try {
+                if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@launch
                 val result = sendMessageViaOpenChat(wv, decision.text)
+                if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@launch
                 val verified = (result == "verified_in_list" || result == "verified_cleared")
                 val app = application as LmsAssistantApp
                 if (verified) {
@@ -921,8 +958,10 @@ class SessionActivity : ComponentActivity() {
                                 closingStatus = SessionStepStatus.DONE,
                                 closingLabel = "خسته نباشید ارسال شد"
                             )
-                            app.container.repository.markClosingSent(classId)
-                            app.container.repository.updateSessionStatus(classId, SessionStatus.COMPLETED)
+                            if (!isWakeTestSession()) {
+                                app.container.repository.markClosingSent(classId)
+                                app.container.repository.updateSessionStatus(classId, SessionStatus.COMPLETED)
+                            }
                             ClassAssistantService.updateStatus(
                                 this@SessionActivity,
                                 "پیام «${decision.text}» ارسال شد",
@@ -957,9 +996,62 @@ class SessionActivity : ComponentActivity() {
     }
 
     private fun drainPendingAutoMessages() {
+        if (sessionClosedCleanly || classEndDetector.isConfirmed()) {
+            pendingAutoMessages.clear()
+            return
+        }
         if (chatSendInFlight || webViewRef == null) return
         val next = pendingAutoMessages.removeFirstOrNull() ?: return
         sendAutoMessageWithPanelOpen(next)
+    }
+
+    private fun completeSessionCleanly(reasonFa: String) {
+        if (sessionClosedCleanly) return
+        sessionClosedCleanly = true
+        triggerEngine?.markSessionClosed()
+        pendingAutoMessages.clear()
+        errorState.value = null
+        errorStepState.value = null
+        showLoadingOverlayState.value = false
+        showTopProgressState.value = false
+        showAudioRetryState.value = false
+        completedReasonState.value = reasonFa
+        updateEntryStep(SessionStepStatus.DONE, "کلاس به پایان رسید")
+
+        val staleWv = webViewRef
+        webViewRef = null
+        staleWv?.post { destroyWebViewSafely(staleWv) }
+
+        val app = application as LmsAssistantApp
+        if (isWakeTestSession() && !wakeTestOutcomeRecorded) {
+            if (wakeTestAudioDone && wakeTestGreetingSent) {
+                maybeRecordWakeTestSuccess()
+            } else {
+                wakeTestOutcomeRecorded = true
+                val detail = "اتاق تست پیش از تکمیل مراحل پایان یافت ($reasonFa | صوت: ${if (wakeTestAudioDone) "وصل" else "ناقص"} | سلام: ${if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد"})."
+                ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.FAILED, detail)
+            }
+        }
+
+        lifecycleScope.launch {
+            if (!isWakeTestSession() && classId.isNotBlank()) {
+                app.container.repository.updateSessionStatus(classId, SessionStatus.COMPLETED)
+            }
+            app.container.repository.log(
+                LogCategory.SESSION,
+                "پایان کلاس تأیید شد ($reasonFa) — کلاس تمام‌شده ثبت شد و صفحه جلسه به‌صورت خودکار بسته شد.",
+                classTitle = classTitle
+            )
+        }
+
+        ClassAssistantService.stopCompleted(this, classId, classTitle)
+
+        lifecycleScope.launch {
+            delay(1_200L)
+            if (!isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
     }
 
     private fun sendQuickComment(chipIndex: Int, comment: String) {
@@ -1034,6 +1126,7 @@ class SessionActivity : ComponentActivity() {
     }
 
     private fun failSession(step: String, message: String, url: String = "") {
+        if (sessionClosedCleanly || classEndDetector.isConfirmed()) return
         val staleWv = webViewRef
         webViewRef = null
         lastLoadedUrlInFactory = ""
@@ -1109,6 +1202,7 @@ class SessionActivity : ComponentActivity() {
                     val safeText = text.orEmpty()
                     val safeSender = senderName.orEmpty()
                     runOnUiThread {
+                        if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@runOnUiThread
                         val decision = triggerEngine?.onChatMessageReceived(
                             messageId = messageId,
                             senderName = safeSender,
@@ -1249,11 +1343,15 @@ class SessionActivity : ComponentActivity() {
                     loadingTitleState.value = "آماده‌سازی اتاق بیگ‌بلوباتن..."
                     loadingDetailState.value = "در حال شناسایی اسلاید و پنل چت"
                 } else {
+                    if (sessionClosedCleanly) return
                     view?.evaluateJavascript(BbbAutomationScripts.READ_PAGE_TEXT_JS) { raw ->
+                        if (sessionClosedCleanly) return@evaluateJavascript
                         val text = runCatching {
                             JSONTokener(raw ?: "\"\"").nextValue() as? String
                         }.getOrNull().orEmpty()
-                        if (LmsUrlPolicy.looksLikeNotFoundText(text)) {
+                        if (LmsUrlPolicy.looksLikeNotFoundText(text) &&
+                            !(classEndDetector.hasEntered() && ClassEndDetector.isReturnedToLmsUrl(finalUrl))
+                        ) {
                             failSession(
                                 step = "ورود به جلسه (۴۰۴)",
                                 message = "صفحه جلسه یافت نشد.",
@@ -1272,6 +1370,7 @@ class SessionActivity : ComponentActivity() {
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
+                if (sessionClosedCleanly) return
                 val safeUrl = BbbWebViewConfig.redactSensitiveUrl(request?.url?.toString().orEmpty())
                 val code = error?.errorCode ?: 0
                 val desc = error?.description?.toString().orEmpty().ifBlank { "خطای بارگذاری شبکه" }
@@ -1304,6 +1403,7 @@ class SessionActivity : ComponentActivity() {
                 request: WebResourceRequest?,
                 errorResponse: WebResourceResponse?
             ) {
+                if (sessionClosedCleanly) return
                 if (errorResponse == null || errorResponse.statusCode < 400) return
                 val safeUrl = BbbWebViewConfig.redactSensitiveUrl(request?.url?.toString().orEmpty())
                 if (request?.isForMainFrame == true) {
@@ -1336,19 +1436,19 @@ class SessionActivity : ComponentActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                val crashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    detail?.didCrash() == true
-                } else {
-                    true
-                }
                 val isActiveView = (view === webViewRef)
-                val lastUrl = currentUrlState.value
-                // Cleanly detach and destroy the dead WebView outside the active callback
                 if (isActiveView) {
                     webViewRef = null
                     lastLoadedUrlInFactory = ""
                 }
                 view?.post { destroyWebViewSafely(view) }
+                if (sessionClosedCleanly) return true
+                val crashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    true
+                }
+                val lastUrl = currentUrlState.value
                 if (isActiveView) {
                     val reason = if (crashed) {
                         "موتور نمایش صفحه جلسه متوقف شد. برای شروع با WebView تازه روی «تلاش مجدد» بزنید."
@@ -1389,6 +1489,9 @@ class SessionActivity : ComponentActivity() {
         chatSendInFlight = false
         chatPanelAutoOpenedOnce = false
         pendingAutoMessages.clear()
+        classEndDetector.reset()
+        sessionClosedCleanly = false
+        completedReasonState.value = null
         sessionDetailsDismissInFlight = false
         wakeTestAudioDone = false
         wakeTestModalClosed = false

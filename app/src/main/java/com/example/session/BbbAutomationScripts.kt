@@ -102,10 +102,20 @@ object BbbAutomationScripts {
                                   bodyNorm.includes('waiting for the meeting to start') ||
                                   bodyNorm.includes('has not started yet');
 
+          var hasMeetingEndedText = !isWaitingForClass && (
+                                    bodyNorm.includes('جلسه پایان یافته') ||
+                                    bodyNorm.includes('جلسه به پایان رسید') ||
+                                    bodyNorm.includes('کلاس پایان یافته') ||
+                                    bodyNorm.includes('کلاس به پایان رسید') ||
+                                    bodyNorm.includes('اتاق بسته شد') ||
+                                    bodyNorm.includes('meeting has ended') ||
+                                    bodyNorm.includes('this meeting has ended') ||
+                                    bodyNorm.includes('session has ended') ||
+                                    bodyNorm.includes('the meeting was ended'));
+
           var hasErrorText = !isWaitingForClass && (
                              bodyNorm.includes('صفحه مورد نظر یافت نشد') ||
-                             bodyNorm.includes('جلسه پایان یافته') ||
-                             bodyNorm.includes('meeting has ended') ||
+                             hasMeetingEndedText ||
                              bodyNorm.includes('failed to join') ||
                              bodyNorm.includes('unable to connect') ||
                              bodyNorm.includes('could not connect') ||
@@ -139,7 +149,8 @@ object BbbAutomationScripts {
             hasBbbLoading: hasBbbLoading,
             pageTitle: pageTitle,
             visibleSnippet: visibleSnippet,
-            isWaitingForClass: isWaitingForClass
+            isWaitingForClass: isWaitingForClass,
+            hasMeetingEndedText: hasMeetingEndedText
           });
         })();
     """.trimIndent()

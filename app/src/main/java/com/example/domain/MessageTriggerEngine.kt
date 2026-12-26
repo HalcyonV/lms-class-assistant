@@ -23,16 +23,25 @@ class MessageTriggerEngine(
     @Volatile
     private var closingSent: Boolean = initialClosingSent
 
+    @Volatile
+    private var sessionClosed: Boolean = false
+
     private val seenMessageFingerprints = LinkedHashSet<String>()
     private val lock = Any()
 
     fun isGreetingSent(): Boolean = greetingSent
     fun isClosingSent(): Boolean = closingSent
+    fun isSessionClosed(): Boolean = sessionClosed
+
+    fun markSessionClosed() = synchronized(lock) {
+        sessionClosed = true
+    }
 
     /**
      * Decides whether the start-of-class greeting should be dispatched right now.
      */
     fun onSessionConnected(greetingEnabled: Boolean): MessageDecision = synchronized(lock) {
+        if (sessionClosed) return MessageDecision.None(reason = "جلسه پایان یافته است؛ پیامی ارسال نمی‌شود")
         if (!greetingEnabled) return MessageDecision.None(reason = "پیام‌های خودکار در تنظیمات غیرفعال است")
         if (greetingSent) return MessageDecision.DuplicateBlocked(GREETING_MESSAGE, "سلام قبلاً برای این کلاس ارسال شده است")
         greetingSent = true
@@ -54,6 +63,7 @@ class MessageTriggerEngine(
         isSelf: Boolean,
         greetingEnabled: Boolean
     ): MessageDecision = synchronized(lock) {
+        if (sessionClosed) return MessageDecision.None("جلسه پایان یافته است؛ پیامی ارسال نمی‌شود")
         if (isSelf) return MessageDecision.None("پیام ارسالی خود کاربر نادیده گرفته شد")
         val normalizedText = PersianTextUtils.normalizePersianForMatch(text)
         if (normalizedText.isEmpty()) return MessageDecision.None("پیام خالی نادیده گرفته شد")
@@ -99,6 +109,7 @@ class MessageTriggerEngine(
         nowMillis: Long,
         greetingEnabled: Boolean
     ): MessageDecision = synchronized(lock) {
+        if (sessionClosed) return MessageDecision.None("جلسه پایان یافته است؛ پیامی ارسال نمی‌شود")
         if (endTimeMillis <= 0L) {
             return MessageDecision.None("ساعت پایان کلاس در تقویم مشخص نیست؛ منتظر «$TRIGGER_PHRASE» در چت")
         }
@@ -123,6 +134,7 @@ class MessageTriggerEngine(
      * Explicit trigger for Safe Test simulation when a sample class has no fabricated end time.
      */
     fun onSimulatedEndReached(greetingEnabled: Boolean): MessageDecision = synchronized(lock) {
+        if (sessionClosed) return MessageDecision.None("جلسه پایان یافته است؛ پیامی ارسال نمی‌شود")
         if (!greetingEnabled) {
             return MessageDecision.None("پیام‌های خودکار خاموش است")
         }
@@ -149,6 +161,7 @@ class MessageTriggerEngine(
      * Rolls back the in-memory flag if a real WebView send action genuinely failed before dispatch.
      */
     fun rollbackUnsent(kind: MessageKind) = synchronized(lock) {
+        if (sessionClosed) return
         when (kind) {
             MessageKind.GREETING -> greetingSent = false
             MessageKind.CLOSING_BY_CHAT, MessageKind.CLOSING_BY_TIME -> closingSent = false

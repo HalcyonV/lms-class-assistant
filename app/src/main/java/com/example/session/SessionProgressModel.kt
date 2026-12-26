@@ -81,7 +81,8 @@ data class BbbRoomInspection(
     val hasBbbLoading: Boolean = false,
     val pageTitle: String = "",
     val visibleSnippet: String = "",
-    val isWaitingForClass: Boolean = false
+    val isWaitingForClass: Boolean = false,
+    val hasMeetingEndedText: Boolean = false
 ) {
     companion object {
         fun fromJson(rawJson: String?): BbbRoomInspection {
@@ -105,7 +106,8 @@ data class BbbRoomInspection(
                     hasBbbLoading = obj.optBoolean("hasBbbLoading", false),
                     pageTitle = obj.optString("pageTitle", ""),
                     visibleSnippet = obj.optString("visibleSnippet", ""),
-                    isWaitingForClass = obj.optBoolean("isWaitingForClass", false)
+                    isWaitingForClass = obj.optBoolean("isWaitingForClass", false),
+                    hasMeetingEndedText = obj.optBoolean("hasMeetingEndedText", false)
                 )
             }.getOrDefault(BbbRoomInspection())
         }
