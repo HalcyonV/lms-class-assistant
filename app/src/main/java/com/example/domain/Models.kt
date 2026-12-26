@@ -112,6 +112,7 @@ data class AppSettings(
     val extraBbbHost: String = "",
     val parserConfig: CalendarParserConfig = CalendarParserConfig(),
     val quickComments: List<String> = QuickCommentsDefaults.DEFAULT_COMMENTS,
+    val confirmBeforeQuickComment: Boolean = true,
     val lastSyncMillis: Long = 0L
 )
 

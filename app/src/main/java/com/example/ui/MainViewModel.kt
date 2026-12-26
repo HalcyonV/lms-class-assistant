@@ -8,9 +8,12 @@ import androidx.lifecycle.viewModelScope
 import com.example.LmsAssistantApp
 import com.example.domain.ActivityLogEntry
 import com.example.domain.AppSettings
+import com.example.domain.BedtimeReadinessEvaluator
+import com.example.domain.BedtimeReadinessReport
 import com.example.domain.CalendarParserConfig
 import com.example.domain.ClassSession
 import com.example.domain.DiagnosticSnapshot
+import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
 import com.example.domain.OperationMode
 import com.example.domain.SchedulerSnapshot
@@ -71,8 +74,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showWebViewLogin = MutableStateFlow(false)
     val showWebViewLogin: StateFlow<Boolean> = _showWebViewLogin.asStateFlow()
 
+    private val _bedtimeReadiness = MutableStateFlow(buildReadinessReport())
+    val bedtimeReadiness: StateFlow<BedtimeReadinessReport> = _bedtimeReadiness.asStateFlow()
+
     init {
         refreshPermissionAndAlarmSnapshot()
+    }
+
+    private fun buildReadinessReport(): BedtimeReadinessReport {
+        return BedtimeReadinessEvaluator.evaluate(
+            hasCredentials = container.credentialVault.hasCredentials(),
+            loginCheckState = container.loginCheckState.value,
+            loginVerifiedAtMillis = container.loginVerifiedAtMillis.value,
+            exactAlarmGranted = ClassScheduler.checkExactAlarmGrantedNullable(app),
+            fullScreenIntentGranted = ClassScheduler.checkFullScreenIntentGrantedNullable(app),
+            batteryUnrestricted = ClassScheduler.checkBatteryUnrestrictedNullable(app),
+            notificationsGranted = ClassScheduler.checkNotificationsGrantedNullable(app)
+        )
+    }
+
+    private fun refreshBedtimeReadiness() {
+        _bedtimeReadiness.value = buildReadinessReport()
     }
 
     fun refreshPermissionAndAlarmSnapshot() {
@@ -87,6 +109,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ClassScheduler.refreshSnapshot(app, currentSettings.autoJoinEnabled)
             }
             ClassScheduler.refreshWakeTestSnapshot(app)
+            refreshBedtimeReadiness()
         }
     }
 
@@ -118,9 +141,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             container.credentialVault.save(cleanUser, password)
+            container.recordLoginVerification(LmsLoginCheckState.UNKNOWN)
             _hasCredentials.value = true
             _maskedUsername.value = container.credentialVault.maskedUsername()
             _showLoginDialog.value = false
+            refreshBedtimeReadiness()
             container.repository.log(
                 LogCategory.AUTH,
                 "اطلاعات ورود با رمزنگاری Android Keystore روی دستگاه ذخیره شد (بدون ثبت رمز عبور)."
@@ -165,10 +190,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun handleSyncResult(result: LmsSyncResult, autoJoinEnabled: Boolean) {
         when (result) {
             is LmsSyncResult.Success -> {
+                container.recordLoginVerification(LmsLoginCheckState.VERIFIED)
                 container.repository.saveSyncedSessions(result.sessions)
                 container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
                 val persistedSessions = container.repository.getLiveSessions()
                 val summary = ClassScheduler.scheduleAllUpcoming(app, persistedSessions, autoJoinEnabled)
+                refreshBedtimeReadiness()
 
                 val msg = buildString {
                     if (result.sessions.isEmpty()) {
@@ -218,6 +245,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             is LmsSyncResult.AuthError -> {
+                container.recordLoginVerification(LmsLoginCheckState.FAILED)
+                refreshBedtimeReadiness()
                 container.recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
@@ -239,6 +268,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             is LmsSyncResult.NeedsInteractiveLogin -> {
+                container.recordLoginVerification(LmsLoginCheckState.FAILED)
+                refreshBedtimeReadiness()
                 container.recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
@@ -486,6 +517,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setConfirmBeforeQuickComment(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.setConfirmBeforeQuickComment(enabled)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                if (enabled) {
+                    "تأیید قبل از ارسال کامنت آماده فعال شد."
+                } else {
+                    "تأیید قبل از ارسال کامنت آماده خاموش شد (ارسال مستقیم)."
+                }
+            )
+        }
+    }
+
     fun clearLogs() {
         viewModelScope.launch {
             container.repository.clearLogs()
@@ -504,6 +549,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _hasCredentials.value = false
             _maskedUsername.value = null
             _syncState.value = SyncBannerState.Idle
+            refreshBedtimeReadiness()
             container.repository.log(
                 LogCategory.AUTH,
                 "خروج انجام شد؛ اطلاعات ورود رمزنگاری‌شده، کوکی‌ها، کلاس‌های ذخیره‌شده و زمان‌بندی‌ها پاک شدند."

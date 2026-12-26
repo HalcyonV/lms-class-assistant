@@ -52,14 +52,10 @@ import com.example.domain.ActivityLogEntry
 import com.example.domain.DiagnosticSnapshot
 import com.example.domain.LmsUrlPolicy
 import com.example.domain.LogCategory
+import com.example.domain.LogFilter
 import com.example.domain.PersianTextUtils
+import com.example.domain.SafeLogSanitizer
 import kotlinx.coroutines.delay
-
-private enum class LogFilter(val labelFa: String) {
-    ALL("همه"),
-    MESSAGES("پیام‌ها"),
-    ERRORS("خطاها")
-}
 
 @Composable
 fun LogsScreen(
@@ -71,11 +67,19 @@ fun LogsScreen(
     var selectedFilter by remember { mutableStateOf(LogFilter.ALL) }
     var showConfirmClear by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var copiedLogsNotice by remember { mutableStateOf(false) }
 
     LaunchedEffect(copiedNotice) {
         if (copiedNotice) {
             delay(2_000L)
             copiedNotice = false
+        }
+    }
+
+    LaunchedEffect(copiedLogsNotice) {
+        if (copiedLogsNotice) {
+            delay(2_000L)
+            copiedLogsNotice = false
         }
     }
 
@@ -89,12 +93,7 @@ fun LogsScreen(
     }
 
     val filtered = remember(logs, selectedFilter) {
-        val realLogs = logs.filterNot { it.isDryRun || it.category == LogCategory.DRY_RUN }
-        when (selectedFilter) {
-            LogFilter.ALL -> realLogs
-            LogFilter.MESSAGES -> realLogs.filter { it.category == LogCategory.MESSAGE }
-            LogFilter.ERRORS -> realLogs.filter { it.category == LogCategory.ERROR }
-        }
+        SafeLogSanitizer.filterLogs(logs, selectedFilter)
     }
 
     if (showConfirmClear) {
@@ -136,16 +135,43 @@ fun LogsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (logs.isNotEmpty()) {
-                IconButton(
-                    onClick = { showConfirmClear = true },
-                    modifier = Modifier.testTag("clear_logs_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val safeText = SafeLogSanitizer.buildSafeCopyableLogsText(
+                            logs = logs,
+                            filter = selectedFilter,
+                            diagnosticText = reportToShow
+                        )
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("LMS Safe Logs", safeText))
+                        copiedLogsNotice = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.testTag("copy_safe_logs_button")
                 ) {
                     Icon(
-                        Icons.Filled.DeleteOutline,
-                        contentDescription = "پاک کردن گزارش‌ها",
-                        tint = MaterialTheme.colorScheme.error
+                        Icons.Filled.ContentCopy,
+                        contentDescription = "کپی گزارش امن",
+                        modifier = Modifier.size(16.dp)
                     )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (copiedLogsNotice) "کپی شد" else "کپی گزارش امن")
+                }
+                if (logs.isNotEmpty()) {
+                    IconButton(
+                        onClick = { showConfirmClear = true },
+                        modifier = Modifier.testTag("clear_logs_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.DeleteOutline,
+                            contentDescription = "پاک کردن گزارش‌ها",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -176,7 +202,12 @@ fun LogsScreen(
                     OutlinedButton(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("LMS Diagnostic", reportToShow))
+                            cm.setPrimaryClip(
+                                ClipData.newPlainText(
+                                    "LMS Diagnostic",
+                                    SafeLogSanitizer.sanitize(reportToShow)
+                                )
+                            )
                             copiedNotice = true
                         },
                         modifier = Modifier.testTag("copy_diagnostic_button")

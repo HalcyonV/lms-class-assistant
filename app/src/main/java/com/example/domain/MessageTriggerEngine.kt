@@ -160,11 +160,13 @@ class MessageTriggerEngine(
     /**
      * Rolls back the in-memory flag if a real WebView send action genuinely failed before dispatch.
      */
-    fun rollbackUnsent(kind: MessageKind) = synchronized(lock) {
-        if (sessionClosed) return
-        when (kind) {
-            MessageKind.GREETING -> greetingSent = false
-            MessageKind.CLOSING_BY_CHAT, MessageKind.CLOSING_BY_TIME -> closingSent = false
+    fun rollbackUnsent(kind: MessageKind) {
+        synchronized(lock) {
+            if (sessionClosed) return
+            when (kind) {
+                MessageKind.GREETING -> greetingSent = false
+                MessageKind.CLOSING_BY_CHAT, MessageKind.CLOSING_BY_TIME -> closingSent = false
+            }
         }
     }
 }

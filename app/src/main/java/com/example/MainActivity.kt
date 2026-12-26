@@ -66,6 +66,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.AppTab
 import com.example.domain.OperationMode
+import com.example.domain.ReadinessItemId
+import com.example.domain.ReadinessStatus
 import com.example.service.ClassAssistantService
 import com.example.ui.LmsLoginDialog
 import com.example.ui.LogsScreen
@@ -159,12 +161,23 @@ private fun LmsAssistantRoot(
         }
     }
 
+    val openNotificationSettings: () -> Unit = {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+        val opened = runCatching { context.startActivity(intent) }.isSuccess
+        if (!opened) {
+            onRequestNotificationPermission()
+        }
+    }
+
     val liveSessions by viewModel.liveSessions.collectAsStateWithLifecycle()
     val logs by viewModel.activityLogs.collectAsStateWithLifecycle()
     val diagnosticText by viewModel.latestDiagnosticText.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val schedulerSnapshot by viewModel.schedulerSnapshot.collectAsStateWithLifecycle()
     val wakeTestSnapshot by viewModel.wakeTestSnapshot.collectAsStateWithLifecycle()
+    val bedtimeReadiness by viewModel.bedtimeReadiness.collectAsStateWithLifecycle()
     val hasCredentials by viewModel.hasCredentials.collectAsStateWithLifecycle()
     val maskedUsername by viewModel.maskedUsername.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
@@ -374,7 +387,34 @@ private fun LmsAssistantRoot(
                                     onRequestNotificationPermission = onRequestNotificationPermission,
                                     onOpenExactAlarmSettings = openExactAlarmSettings,
                                     onOpenBatterySettings = openBatterySettings,
-                                    onOpenFullScreenIntentSettings = openFullScreenIntentSettings
+                                    onOpenFullScreenIntentSettings = openFullScreenIntentSettings,
+                                    bedtimeReadiness = bedtimeReadiness,
+                                    onReadinessItemClick = { itemId ->
+                                        when (itemId) {
+                                            ReadinessItemId.LMS_LOGIN -> {
+                                                val loginItem = bedtimeReadiness.items.firstOrNull { it.id == ReadinessItemId.LMS_LOGIN }
+                                                if (!hasCredentials || loginItem?.status == ReadinessStatus.MISSING) {
+                                                    viewModel.openLoginDialog()
+                                                } else {
+                                                    selectedTab = AppTab.SCHEDULE
+                                                    viewModel.refreshSchedule()
+                                                }
+                                            }
+                                            ReadinessItemId.EXACT_ALARM -> openExactAlarmSettings()
+                                            ReadinessItemId.FULL_SCREEN_INTENT -> openFullScreenIntentSettings()
+                                            ReadinessItemId.BATTERY_UNRESTRICTED -> openBatterySettings()
+                                            ReadinessItemId.NOTIFICATIONS -> {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                                    !schedulerSnapshot.notificationsGranted
+                                                ) {
+                                                    onRequestNotificationPermission()
+                                                } else {
+                                                    openNotificationSettings()
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onConfirmBeforeQuickCommentChange = viewModel::setConfirmBeforeQuickComment
                                 )
                             }
                         }

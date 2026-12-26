@@ -32,6 +32,7 @@ class SettingsStore(private val context: Context) {
         val SEL_LINK = stringPreferencesKey("parser_link_selector")
         val SEL_DATE = stringPreferencesKey("parser_date_selector")
         val QUICK_COMMENTS = stringPreferencesKey("quick_comments")
+        val CONFIRM_QUICK_COMMENT = booleanPreferencesKey("confirm_before_quick_comment")
         val LAST_SYNC = longPreferencesKey("last_sync_millis")
     }
 
@@ -58,6 +59,7 @@ class SettingsStore(private val context: Context) {
                 dateSelector = prefs[Keys.SEL_DATE]?.takeIf { it.isNotBlank() } ?: defaults.dateSelector
             ),
             quickComments = QuickCommentsDefaults.decode(prefs[Keys.QUICK_COMMENTS]),
+            confirmBeforeQuickComment = prefs[Keys.CONFIRM_QUICK_COMMENT] ?: true,
             lastSyncMillis = prefs[Keys.LAST_SYNC] ?: 0L
         )
     }
@@ -112,6 +114,10 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit {
             it.remove(Keys.QUICK_COMMENTS)
         }
+    }
+
+    suspend fun setConfirmBeforeQuickComment(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.CONFIRM_QUICK_COMMENT] = enabled }
     }
 
     suspend fun resetLastSync() {

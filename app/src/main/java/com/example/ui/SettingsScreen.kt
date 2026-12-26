@@ -58,7 +58,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.AppSettings
+import com.example.domain.BedtimeReadinessReport
 import com.example.domain.OperationMode
+import com.example.domain.ReadinessItemId
 import com.example.domain.SchedulerSnapshot
 import com.example.ui.theme.SuccessGreen
 
@@ -80,7 +82,10 @@ fun SettingsScreen(
     onRequestNotificationPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
-    onOpenFullScreenIntentSettings: () -> Unit = {}
+    onOpenFullScreenIntentSettings: () -> Unit = {},
+    bedtimeReadiness: BedtimeReadinessReport? = null,
+    onReadinessItemClick: (ReadinessItemId) -> Unit = {},
+    onConfirmBeforeQuickCommentChange: (Boolean) -> Unit = {}
 ) {
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showQuickCommentsDialog by remember { mutableStateOf(false) }
@@ -127,6 +132,15 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (bedtimeReadiness != null) {
+            item {
+                BedtimeReadinessCard(
+                    report = bedtimeReadiness,
+                    onItemClick = onReadinessItemClick
+                )
+            }
+        }
+
         item {
             SettingsCard(title = "حساب LMS") {
                 Row(
@@ -294,6 +308,18 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    ToggleRow(
+                        title = "تأیید قبل از ارسال کامنت آماده",
+                        checked = settings.confirmBeforeQuickComment,
+                        onCheckedChange = onConfirmBeforeQuickCommentChange,
+                        testTag = "toggle_confirm_quick_comment"
+                    )
+                    Text(
+                        text = "پیام‌های خودکار «سلام» و «خسته نباشید» منتظر این تأیید نمی‌مانند.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

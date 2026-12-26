@@ -163,6 +163,54 @@ object ClassScheduler {
     }
 
     /**
+     * Nullable permission probes for honest readiness checklists:
+     * returns null (shown as amber/unknown, NEVER green) if the OS service is unavailable or throws.
+     */
+    fun checkExactAlarmGrantedNullable(context: Context): Boolean? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return null
+                am.canScheduleExactAlarms()
+            }.getOrNull()
+        } else {
+            true
+        }
+    }
+
+    fun checkNotificationsGrantedNullable(context: Context): Boolean? {
+        return runCatching {
+            val systemEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
+            if (!systemEnabled) return@runCatching false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }.getOrNull()
+    }
+
+    fun checkBatteryUnrestrictedNullable(context: Context): Boolean? {
+        return runCatching {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return null
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrNull()
+    }
+
+    fun checkFullScreenIntentGrantedNullable(context: Context): Boolean? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return null
+                nm.canUseFullScreenIntent()
+            }.getOrNull()
+        } else {
+            true
+        }
+    }
+
+    /**
      * Schedules an alarm using [AlarmManager.setAlarmClock] when exact alarms are permitted
      * so modern Android (12–16+) reliably wakes the device out of Doze and allows lock-screen
      * class launch. Falls back cleanly to setExactAndAllowWhileIdle -> setAndAllowWhileIdle.

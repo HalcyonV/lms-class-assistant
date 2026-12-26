@@ -7,6 +7,7 @@ import com.example.data.KeystoreCredentialVault
 import com.example.data.LocalRepository
 import com.example.data.SettingsStore
 import com.example.domain.DiagnosticSnapshot
+import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
 import com.example.network.LmsSessionClient
 import com.example.network.LmsSyncResult
@@ -31,6 +32,29 @@ class AppContainer(private val context: Context) {
     private val _latestDiagnostic = MutableStateFlow(diagPrefs.getString("last_report", null))
     val latestDiagnosticText: StateFlow<String?> = _latestDiagnostic.asStateFlow()
 
+    private val _loginCheckState = MutableStateFlow(loadLoginCheckState())
+    val loginCheckState: StateFlow<LmsLoginCheckState> = _loginCheckState.asStateFlow()
+
+    private val _loginVerifiedAtMillis = MutableStateFlow(diagPrefs.getLong("login_verified_at", 0L))
+    val loginVerifiedAtMillis: StateFlow<Long> = _loginVerifiedAtMillis.asStateFlow()
+
+    private fun loadLoginCheckState(): LmsLoginCheckState {
+        val raw = diagPrefs.getString("login_check_state", null)
+        return runCatching {
+            if (raw != null) LmsLoginCheckState.valueOf(raw) else LmsLoginCheckState.UNKNOWN
+        }.getOrDefault(LmsLoginCheckState.UNKNOWN)
+    }
+
+    fun recordLoginVerification(state: LmsLoginCheckState, verifiedAtMillis: Long = System.currentTimeMillis()) {
+        val savedTimestamp = if (state == LmsLoginCheckState.VERIFIED) verifiedAtMillis else 0L
+        diagPrefs.edit()
+            .putString("login_check_state", state.name)
+            .putLong("login_verified_at", savedTimestamp)
+            .apply()
+        _loginCheckState.value = state
+        _loginVerifiedAtMillis.value = savedTimestamp
+    }
+
     fun recordDiagnostic(snapshot: DiagnosticSnapshot) {
         val text = snapshot.buildCopyableText()
         diagPrefs.edit().putString("last_report", text).apply()
@@ -38,8 +62,14 @@ class AppContainer(private val context: Context) {
     }
 
     fun clearDiagnostic() {
-        diagPrefs.edit().remove("last_report").apply()
+        diagPrefs.edit()
+            .remove("last_report")
+            .remove("login_check_state")
+            .remove("login_verified_at")
+            .apply()
         _latestDiagnostic.value = null
+        _loginCheckState.value = LmsLoginCheckState.UNKNOWN
+        _loginVerifiedAtMillis.value = 0L
     }
 
     suspend fun syncScheduleSilently(): Boolean {
@@ -55,6 +85,7 @@ class AppContainer(private val context: Context) {
             is LmsSyncResult.Success -> {
                 repository.saveSyncedSessions(result.sessions)
                 settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                recordLoginVerification(LmsLoginCheckState.VERIFIED)
                 val persistedSessions = repository.getLiveSessions()
                 val summary = ClassScheduler.scheduleAllUpcoming(context, persistedSessions, settings.autoJoinEnabled)
                 recordDiagnostic(
@@ -76,6 +107,7 @@ class AppContainer(private val context: Context) {
                 true
             }
             is LmsSyncResult.AuthError -> {
+                recordLoginVerification(LmsLoginCheckState.FAILED)
                 recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
@@ -88,6 +120,7 @@ class AppContainer(private val context: Context) {
                 false
             }
             is LmsSyncResult.NeedsInteractiveLogin -> {
+                recordLoginVerification(LmsLoginCheckState.FAILED)
                 recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),

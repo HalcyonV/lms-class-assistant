@@ -35,9 +35,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -141,6 +144,9 @@ class SessionActivity : ComponentActivity() {
     private val classEndDetector = ClassEndDetector()
     private var sessionClosedCleanly = false
     private val completedReasonState = mutableStateOf<String?>(null)
+    private var confirmBeforeQuickComment = true
+    private val quickCommentConfirmController = QuickCommentConfirmController()
+    private val pendingQuickConfirmState = mutableStateOf<PendingQuickComment?>(null)
 
     private fun isWakeTestSession(): Boolean = classId == ClassScheduler.WAKE_TEST_CLASS_ID
 
@@ -181,6 +187,7 @@ class SessionActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.container.settingsStore.settingsFlow.collect { latest ->
                 quickCommentsState.value = latest.quickComments
+                confirmBeforeQuickComment = latest.confirmBeforeQuickComment
                 if (!isWakeTestSession()) {
                     greetingEnabled = latest.greetingEnabled
                     joinAudioEnabled = latest.joinAudioEnabled
@@ -514,9 +521,82 @@ class SessionActivity : ComponentActivity() {
                                 chipStatuses = quickChipStatuses,
                                 feedbackText = quickFeedback,
                                 feedbackIsError = quickFeedbackIsError,
-                                onChipClick = { idx, comment -> sendQuickComment(idx, comment) }
+                                onChipClick = { idx, comment ->
+                                    when (val action = quickCommentConfirmController.onChipClicked(
+                                        chipIndex = idx,
+                                        rawText = comment,
+                                        confirmEnabled = confirmBeforeQuickComment,
+                                        sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                    )) {
+                                        is QuickCommentAction.SendNow -> sendQuickComment(action.chipIndex, action.text)
+                                        is QuickCommentAction.ShowConfirm -> pendingQuickConfirmState.value = action.pending
+                                        QuickCommentAction.Ignore -> Unit
+                                    }
+                                }
                             )
                         }
+                    }
+
+                    val pendingConfirm by pendingQuickConfirmState
+                    val activeConfirm = pendingConfirm
+                    if (activeConfirm != null && completedReason == null && !sessionClosedCleanly) {
+                        AlertDialog(
+                            onDismissRequest = {
+                                quickCommentConfirmController.onCancel()
+                                pendingQuickConfirmState.value = null
+                            },
+                            title = { Text("تأیید ارسال کامنت") },
+                            text = {
+                                Column {
+                                    Text(
+                                        text = "آیا این پیام در چت کلاس ارسال شود؟",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = "«${activeConfirm.text}»",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val action = quickCommentConfirmController.onConfirm(
+                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                        )
+                                        pendingQuickConfirmState.value = null
+                                        if (action is QuickCommentAction.SendNow) {
+                                            sendQuickComment(action.chipIndex, action.text)
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("quick_comment_confirm_send")
+                                ) {
+                                    Text("ارسال")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        quickCommentConfirmController.onCancel()
+                                        pendingQuickConfirmState.value = null
+                                    },
+                                    modifier = Modifier.testTag("quick_comment_confirm_cancel")
+                                ) {
+                                    Text("انصراف")
+                                }
+                            },
+                            modifier = Modifier.testTag("quick_comment_confirm_dialog")
+                        )
                     }
                 }
             }
@@ -1010,6 +1090,8 @@ class SessionActivity : ComponentActivity() {
         sessionClosedCleanly = true
         triggerEngine?.markSessionClosed()
         pendingAutoMessages.clear()
+        quickCommentConfirmController.onSessionClosed()
+        pendingQuickConfirmState.value = null
         errorState.value = null
         errorStepState.value = null
         showLoadingOverlayState.value = false
@@ -1127,6 +1209,8 @@ class SessionActivity : ComponentActivity() {
 
     private fun failSession(step: String, message: String, url: String = "") {
         if (sessionClosedCleanly || classEndDetector.isConfirmed()) return
+        quickCommentConfirmController.onSessionClosed()
+        pendingQuickConfirmState.value = null
         val staleWv = webViewRef
         webViewRef = null
         lastLoadedUrlInFactory = ""
@@ -1489,6 +1573,8 @@ class SessionActivity : ComponentActivity() {
         chatSendInFlight = false
         chatPanelAutoOpenedOnce = false
         pendingAutoMessages.clear()
+        quickCommentConfirmController.onSessionClosed()
+        pendingQuickConfirmState.value = null
         classEndDetector.reset()
         sessionClosedCleanly = false
         completedReasonState.value = null
@@ -1504,6 +1590,7 @@ class SessionActivity : ComponentActivity() {
         // Explicit wake-up test always verifies full pipeline (listen-only audio + modal close + greeting)
         greetingEnabled = if (isWakeTestSession()) true else settings.greetingEnabled
         joinAudioEnabled = if (isWakeTestSession()) true else settings.joinAudioEnabled
+        confirmBeforeQuickComment = settings.confirmBeforeQuickComment
         extraAllowedHost = settings.extraBbbHost
         quickCommentsState.value = settings.quickComments
 
