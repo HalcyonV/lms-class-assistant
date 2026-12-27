@@ -2,13 +2,17 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
 import com.example.data.AppDatabase
 import com.example.data.KeystoreCredentialVault
 import com.example.data.LocalRepository
 import com.example.data.SettingsStore
+import com.example.domain.ClassSession
 import com.example.domain.DiagnosticSnapshot
 import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
+import com.example.domain.OngoingSessionPolicy
 import com.example.network.LmsSessionClient
 import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
@@ -61,7 +65,13 @@ class AppContainer(private val context: Context) {
         _latestDiagnostic.value = text
     }
 
+    private val autoJoinedOngoingLock = Any()
+    private val autoJoinedOngoingIds = mutableSetOf<String>()
+
     fun clearDiagnostic() {
+        synchronized(autoJoinedOngoingLock) {
+            autoJoinedOngoingIds.clear()
+        }
         diagPrefs.edit()
             .remove("last_report")
             .remove("login_check_state")
@@ -70,6 +80,67 @@ class AppContainer(private val context: Context) {
         _latestDiagnostic.value = null
         _loginCheckState.value = LmsLoginCheckState.UNKNOWN
         _loginVerifiedAtMillis.value = 0L
+    }
+
+    suspend fun maybeAutoJoinOngoingSession(
+        sessions: List<ClassSession>,
+        autoJoinEnabled: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClassSession? {
+        if (!autoJoinEnabled) return null
+        if (ClassAssistantService.activeState.value.isRunning) return null
+        val alreadyJoined = synchronized(autoJoinedOngoingLock) { autoJoinedOngoingIds.toSet() }
+        val candidate = OngoingSessionPolicy.findOngoingAutoJoinCandidate(
+            sessions = sessions,
+            globalAutoJoinEnabled = true,
+            nowMillis = nowMillis,
+            alreadyAutoJoinedIds = alreadyJoined
+        ) ?: return null
+
+        synchronized(autoJoinedOngoingLock) {
+            autoJoinedOngoingIds.add(candidate.id)
+        }
+        val isLate = OngoingSessionPolicy.isLateJoin(candidate.startTimeMillis, nowMillis)
+        val serviceIntent = Intent(context, ClassAssistantService::class.java).apply {
+            action = ClassAssistantService.ACTION_START_SESSION
+            putExtra(ClassScheduler.EXTRA_CLASS_ID, candidate.id)
+            putExtra(ClassScheduler.EXTRA_CLASS_TITLE, candidate.title)
+            putExtra(ClassScheduler.EXTRA_JOIN_URL, candidate.joinUrl)
+            putExtra(ClassScheduler.EXTRA_START_TIME, candidate.startTimeMillis)
+            putExtra(ClassScheduler.EXTRA_END_TIME, candidate.endTimeMillis)
+            putExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+            putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLate)
+        }
+        try {
+            ContextCompat.startForegroundService(context, serviceIntent)
+            repository.log(
+                LogCategory.SESSION,
+                if (isLate) {
+                    "کلاس در حال برگزاری شناسایی شد؛ ورود فوری آغاز شد (ارسال سلام منوط به تأیید شما است)."
+                } else {
+                    "کلاس در حال برگزاری شناسایی شد؛ ورود خودکار آغاز شد."
+                },
+                classTitle = candidate.title
+            )
+        } catch (e: Exception) {
+            repository.log(
+                LogCategory.ERROR,
+                "شروع خودکار کلاس در حال برگزاری مسدود شد (${e.javaClass.simpleName})؛ اعلان ورود فوری نمایش داده شد.",
+                classTitle = candidate.title
+            )
+            ClassAssistantService.postFullScreenAlarmNotification(
+                context = context,
+                classId = candidate.id,
+                classTitle = candidate.title,
+                joinUrl = candidate.joinUrl,
+                startTimeMillis = candidate.startTimeMillis,
+                endTimeMillis = candidate.endTimeMillis,
+                isManualMode = false,
+                messageText = "کلاس در حال برگزاری است — برای ورود فوری لمس کنید.",
+                isLateJoin = isLate
+            )
+        }
+        return candidate
     }
 
     suspend fun syncScheduleSilently(): Boolean {
@@ -88,6 +159,7 @@ class AppContainer(private val context: Context) {
                 recordLoginVerification(LmsLoginCheckState.VERIFIED)
                 val persistedSessions = repository.getLiveSessions()
                 val summary = ClassScheduler.scheduleAllUpcoming(context, persistedSessions, settings.autoJoinEnabled)
+                val ongoingStarted = maybeAutoJoinOngoingSession(persistedSessions, settings.autoJoinEnabled)
                 recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
@@ -100,9 +172,10 @@ class AppContainer(private val context: Context) {
                         entryUrls = result.sessions.map { it.joinUrl }
                     )
                 )
+                val ongoingNote = ongoingStarted?.let { " | ورود فوری به «${it.title}» آغاز شد." }.orEmpty()
                 repository.log(
                     LogCategory.SCHEDULE,
-                    "${result.sessions.size} کلاس از تقویم LMS دریافت شد (${summary.exactCount} آلارم دقیق، ${summary.inexactCount} تقریبی)."
+                    "${result.sessions.size} کلاس از تقویم LMS دریافت شد (${summary.exactCount} آلارم دقیق، ${summary.inexactCount} تقریبی).$ongoingNote"
                 )
                 true
             }

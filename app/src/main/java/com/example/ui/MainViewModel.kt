@@ -15,6 +15,7 @@ import com.example.domain.ClassSession
 import com.example.domain.DiagnosticSnapshot
 import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
+import com.example.domain.OngoingSessionPolicy
 import com.example.domain.OperationMode
 import com.example.domain.SchedulerSnapshot
 import com.example.network.LmsSyncResult
@@ -195,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
                 val persistedSessions = container.repository.getLiveSessions()
                 val summary = ClassScheduler.scheduleAllUpcoming(app, persistedSessions, autoJoinEnabled)
+                val ongoingStarted = container.maybeAutoJoinOngoingSession(persistedSessions, autoJoinEnabled)
                 refreshBedtimeReadiness()
 
                 val msg = buildString {
@@ -213,6 +215,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (summary.inexactCount > 0) {
                             append(" ${summary.inexactCount} آلارم تقریبی است (مجوز آلارم دقیق را فعال کنید).")
+                        }
+                        if (ongoingStarted != null) {
+                            append(" ورود فوری به «${ongoingStarted.title}» آغاز شد.")
                         }
                     }
                 }
@@ -369,6 +374,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun launchLiveSessionNow(session: ClassSession) {
         val isManual = settings.value.operationMode == OperationMode.MANUAL_AUTO_CHAT
+        val isTestRoom = session.id == ClassScheduler.WAKE_TEST_CLASS_ID || session.id == "ui_lms_testroom"
+        val isLateJoin = !isTestRoom && OngoingSessionPolicy.isLateJoin(
+            startTimeMillis = session.startTimeMillis,
+            nowMillis = System.currentTimeMillis()
+        )
         val intent = Intent(app, ClassAssistantService::class.java).apply {
             action = ClassAssistantService.ACTION_START_SESSION
             putExtra(ClassScheduler.EXTRA_CLASS_ID, session.id)
@@ -377,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             putExtra(ClassScheduler.EXTRA_START_TIME, session.startTimeMillis)
             putExtra(ClassScheduler.EXTRA_END_TIME, session.endTimeMillis)
             putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManual)
+            putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
         }
         ContextCompat.startForegroundService(app, intent)
     }

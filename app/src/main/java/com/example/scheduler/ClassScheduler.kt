@@ -25,6 +25,7 @@ import androidx.work.WorkerParameters
 import com.example.LmsAssistantApp
 import com.example.domain.ClassSession
 import com.example.domain.LogCategory
+import com.example.domain.OngoingSessionPolicy
 import com.example.domain.ScheduledAlarmEntry
 import com.example.domain.SchedulerSnapshot
 import com.example.domain.SessionStatus
@@ -69,6 +70,7 @@ object ClassScheduler {
     const val EXTRA_START_TIME = "extra_start_time"
     const val EXTRA_END_TIME = "extra_end_time"
     const val EXTRA_MANUAL_MODE = "extra_manual_mode"
+    const val EXTRA_LATE_JOIN = "extra_late_join"
     const val PRE_JOIN_LEAD_MINUTES = 3
     const val PRE_JOIN_LEAD_MILLIS = PRE_JOIN_LEAD_MINUTES * 60_000L
     const val LATE_JOIN_GRACE_MILLIS = 10 * 60_000L
@@ -286,6 +288,7 @@ object ClassScheduler {
 
         for (session in sessions) {
             val triggerAt = computeAlarmTriggerMillis(session, now) ?: continue
+            val isLate = OngoingSessionPolicy.isLateJoin(session.startTimeMillis, triggerAt)
             val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
                 data = buildAlarmDataUri(session.id)
                 putExtra(EXTRA_CLASS_ID, session.id)
@@ -293,6 +296,7 @@ object ClassScheduler {
                 putExtra(EXTRA_JOIN_URL, session.joinUrl)
                 putExtra(EXTRA_START_TIME, session.startTimeMillis)
                 putExtra(EXTRA_END_TIME, session.endTimeMillis)
+                putExtra(EXTRA_LATE_JOIN, isLate)
             }
             val requestCode = stableRequestCode(session.id)
             val pi = PendingIntent.getBroadcast(
@@ -431,6 +435,7 @@ object ClassScheduler {
             putExtra(EXTRA_START_TIME, triggerAt)
             putExtra(EXTRA_END_TIME, 0L)
             putExtra(EXTRA_MANUAL_MODE, false)
+            putExtra(EXTRA_LATE_JOIN, false)
         }
         val pi = PendingIntent.getBroadcast(
             context,
@@ -563,6 +568,7 @@ class ClassAlarmReceiver : BroadcastReceiver() {
         val startTime = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         val endTime = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         val isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+        val isLateJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false)
         val isWakeTest = (classId == ClassScheduler.WAKE_TEST_CLASS_ID)
 
         // Hold a brief CPU wake lock during handoff so the sleeping device finishes starting the service
@@ -590,6 +596,7 @@ class ClassAlarmReceiver : BroadcastReceiver() {
             putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
             putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
             putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
+            putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin && !isWakeTest)
         }
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
@@ -644,7 +651,8 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                         startTimeMillis = startTime,
                         endTimeMillis = endTime,
                         isManualMode = isManualMode,
-                        messageText = "زمان کلاس فرا رسیده ولی شروع خودکار مسدود شد — برای ورود لمس کنید."
+                        messageText = "زمان کلاس فرا رسیده ولی شروع خودکار مسدود شد — برای ورود لمس کنید.",
+                        isLateJoin = isLateJoin && !isWakeTest
                     )
                     enqueueAlarmFallbackWork(
                         context = context,
@@ -653,7 +661,8 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                         joinUrl = joinUrl,
                         startTime = startTime,
                         endTime = endTime,
-                        reason = errDetail
+                        reason = errDetail,
+                        isLateJoin = isLateJoin && !isWakeTest
                     )
                 } finally {
                     wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
@@ -670,7 +679,8 @@ class ClassAlarmReceiver : BroadcastReceiver() {
         joinUrl: String,
         startTime: Long,
         endTime: Long,
-        reason: String
+        reason: String,
+        isLateJoin: Boolean = false
     ) {
         runCatching {
             val input = Data.Builder()
@@ -679,6 +689,7 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                 .putString(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
                 .putLong(ClassScheduler.EXTRA_START_TIME, startTime)
                 .putLong(ClassScheduler.EXTRA_END_TIME, endTime)
+                .putBoolean(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
                 .putString(AlarmFallbackWorker.KEY_REASON, reason)
                 .build()
             val req = OneTimeWorkRequestBuilder<AlarmFallbackWorker>()
@@ -700,6 +711,7 @@ class AlarmFallbackWorker(
         val joinUrl = inputData.getString(ClassScheduler.EXTRA_JOIN_URL) ?: return Result.failure()
         val startTime = inputData.getLong(ClassScheduler.EXTRA_START_TIME, 0L)
         val endTime = inputData.getLong(ClassScheduler.EXTRA_END_TIME, 0L)
+        val isLateJoin = inputData.getBoolean(ClassScheduler.EXTRA_LATE_JOIN, false)
         val reason = inputData.getString(KEY_REASON).orEmpty()
 
         val app = applicationContext as? LmsAssistantApp
@@ -710,6 +722,7 @@ class AlarmFallbackWorker(
             putExtra(ClassScheduler.EXTRA_JOIN_URL, joinUrl)
             putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
             putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
+            putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
         }
         return try {
             ContextCompat.startForegroundService(applicationContext, serviceIntent)
@@ -733,7 +746,8 @@ class AlarmFallbackWorker(
                 startTimeMillis = startTime,
                 endTimeMillis = endTime,
                 isManualMode = false,
-                messageText = "شروع خودکار مسدود شد؛ برای ورود به کلاس روی این اعلان بزنید."
+                messageText = "شروع خودکار مسدود شد؛ برای ورود به کلاس روی این اعلان بزنید.",
+                isLateJoin = isLateJoin
             )
             Result.success()
         }

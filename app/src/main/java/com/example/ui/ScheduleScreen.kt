@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.AppSettings
 import com.example.domain.ClassSession
+import com.example.domain.OngoingSessionPolicy
 import com.example.domain.OperationMode
 import com.example.domain.PersianTextUtils
 import com.example.domain.ScheduledAlarmEntry
@@ -119,11 +120,11 @@ fun ScheduleScreen(
         }
     }
 
-    val nextClass = remember(sessions, nowMillis) {
-        sessions.firstOrNull {
-            val effectiveEnd = if (it.endTimeMillis > 0L) it.endTimeMillis else it.startTimeMillis + 3 * 60 * 60_000L
-            effectiveEnd > nowMillis
-        }
+    val visibleSessions = remember(sessions, nowMillis) {
+        OngoingSessionPolicy.filterVisibleSessions(sessions, nowMillis)
+    }
+    val nextClass = remember(visibleSessions) {
+        visibleSessions.firstOrNull()
     }
     val hasMissingPermission = !schedulerSnapshot.notificationsGranted ||
         !schedulerSnapshot.exactAlarmGranted ||
@@ -224,7 +225,7 @@ fun ScheduleScreen(
         }
 
         // Show missing permissions warning ONLY when logged in with actual scheduled classes in FULL_AUTO mode
-        if (sessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
+        if (visibleSessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
             item {
                 MissingPermissionsCard(
                     snapshot = schedulerSnapshot,
@@ -255,13 +256,13 @@ fun ScheduleScreen(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    if (sessions.isNotEmpty()) {
+                    if (visibleSessions.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(99.dp),
                             color = MaterialTheme.colorScheme.primaryContainer
                         ) {
                             Text(
-                                text = PersianTextUtils.toPersianDigits(sessions.size.toString()),
+                                text = PersianTextUtils.toPersianDigits(visibleSessions.size.toString()),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -279,7 +280,7 @@ fun ScheduleScreen(
                         }
                     }
                 }
-                if (sessions.isNotEmpty() && settings.autoJoinEnabled) {
+                if (visibleSessions.isNotEmpty() && settings.autoJoinEnabled) {
                     TextButton(
                         onClick = onRescheduleClick,
                         modifier = Modifier.testTag("reschedule_alarms_button")
@@ -292,7 +293,7 @@ fun ScheduleScreen(
             }
         }
 
-        if (sessions.isEmpty()) {
+        if (visibleSessions.isEmpty()) {
             item {
                 Card(
                     shape = RoundedCornerShape(20.dp),
@@ -340,7 +341,7 @@ fun ScheduleScreen(
                 }
             }
         } else {
-            items(sessions, key = { it.id }) { session ->
+            items(visibleSessions, key = { it.id }) { session ->
                 ClassSessionCard(
                     session = session,
                     nowMillis = nowMillis,
@@ -569,6 +570,7 @@ private fun HeroNextStepCard(
                                 Text("ورود به LMS")
                             }
                         } else if (nextClass != null) {
+                            val isNextLive = OngoingSessionPolicy.isOngoing(nextClass, nowMillis)
                             FilledTonalButton(
                                 onClick = onJoinNextClick,
                                 colors = ButtonDefaults.filledTonalButtonColors(
@@ -577,7 +579,7 @@ private fun HeroNextStepCard(
                                 ),
                                 modifier = Modifier.testTag("hero_join_next_button")
                             ) {
-                                Text("ورود")
+                                Text(if (isNextLive) "ورود فوری" else "ورود")
                             }
                         }
                     }
@@ -790,9 +792,9 @@ fun ClassSessionCard(
     actionLabel: String = "ورود",
     onToggleAutoJoin: (Boolean) -> Unit = {}
 ) {
-    val effectiveEnd = if (session.endTimeMillis > 0L) session.endTimeMillis else session.startTimeMillis + 3 * 60 * 60_000L
-    val isLiveNow = nowMillis in session.startTimeMillis..effectiveEnd
-    val isPast = nowMillis > effectiveEnd
+    val isLiveNow = OngoingSessionPolicy.isOngoing(session, nowMillis)
+    val isPast = OngoingSessionPolicy.isEnded(session, nowMillis)
+    val resolvedActionLabel = if (isLiveNow) "ورود فوری" else actionLabel
     val timeRangeText = if (session.endTimeMillis > 0L) {
         "${PersianTextUtils.formatTehranTime(session.startTimeMillis)} تا ${PersianTextUtils.formatTehranTime(session.endTimeMillis)}"
     } else {
@@ -922,7 +924,7 @@ fun ClassSessionCard(
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(actionLabel)
+                    Text(resolvedActionLabel)
                 }
             }
 
