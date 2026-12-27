@@ -11,6 +11,7 @@ package com.example.domain
 object OngoingSessionPolicy {
     const val DEFAULT_UNKNOWN_DURATION_MILLIS: Long = 3 * 60 * 60_000L
     const val LATE_JOIN_THRESHOLD_MILLIS: Long = 10 * 60_000L
+    const val END_SAFETY_MARGIN_MILLIS: Long = LATE_JOIN_THRESHOLD_MILLIS
 
     /**
      * Returns the explicit end time when known, otherwise `startTimeMillis + 3h`.
@@ -24,14 +25,26 @@ object OngoingSessionPolicy {
     }
 
     /**
-     * Returns true for truly finished or cancelled classes.
+     * Returns true ONLY for a real class end:
+     * - Explicit instructor end in BigBlueButton ([ClassSession.endedByInstructor]), OR
+     * - For server `LIVE_NOW` classes, server clock passed `effectiveEnd + END_SAFETY_MARGIN_MILLIS`, OR
+     * - For non-`LIVE_NOW` classes, server clock reached `effectiveEnd`.
+     *
+     * User exit (`LEFT_BY_USER` / `CANCELLED` / non-instructor `COMPLETED`) NEVER ends a class.
      */
     fun isEnded(session: ClassSession, nowMillis: Long): Boolean {
-        if (session.status == SessionStatus.COMPLETED || session.status == SessionStatus.CANCELLED) {
+        if (session.endedByInstructor) {
             return true
         }
         val effectiveEnd = effectiveEndTimeMillis(session)
-        return session.startTimeMillis > 0L && effectiveEnd > 0L && effectiveEnd <= nowMillis
+        if (session.startTimeMillis <= 0L || effectiveEnd <= 0L) {
+            return false
+        }
+        return if (session.serverStatus == NodeRoomSessionState.LIVE_NOW) {
+            nowMillis >= effectiveEnd + END_SAFETY_MARGIN_MILLIS
+        } else {
+            effectiveEnd <= nowMillis
+        }
     }
 
     /**
@@ -90,14 +103,77 @@ object OngoingSessionPolicy {
     }
 
     /**
-     * Returns true when a real class is currently live (either explicitly reported as `LIVE_NOW`
-     * by the server and not locally/temporally ended, or within its active start..end window
-     * when not marked `NOT_HELD`).
+     * Immutable progress snapshot for an active live class card.
+     * [elapsedFraction] is strictly clamped to `0f..1f` and [percent] to `0..100`.
+     */
+    data class LiveSessionProgress(
+        val elapsedFraction: Float,
+        val percent: Int,
+        val remainingMillis: Long,
+        val remainingLabelFa: String
+    )
+
+    /**
+     * Computes elapsed progress and remaining time using the given [serverNowMillis].
+     * Returns `null` when start/end times are missing or invalid (`start <= 0`, `end <= 0`, or `end <= start`),
+     * so the UI hides the progress bar and remaining time cleanly without crashing.
+     */
+    fun computeLiveProgress(
+        session: ClassSession,
+        serverNowMillis: Long
+    ): LiveSessionProgress? {
+        val start = session.startTimeMillis
+        val end = session.endTimeMillis
+        if (start <= 0L || end <= 0L || end <= start) return null
+        val total = (end - start).toDouble()
+        val elapsed = (serverNowMillis - start).toDouble()
+        val fraction = (elapsed / total).toFloat().coerceIn(0f, 1f)
+        val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+        val remaining = (end - serverNowMillis).coerceAtLeast(0L)
+        val label = if (serverNowMillis >= end) {
+            "زمان کلاس به پایان رسیده"
+        } else {
+            "${PersianTextUtils.formatDurationRemaining(remaining)} مانده"
+        }
+        return LiveSessionProgress(
+            elapsedFraction = fraction,
+            percent = percent,
+            remainingMillis = remaining,
+            remainingLabelFa = label
+        )
+    }
+
+    /**
+     * Computes live progress strictly using the Stage 4 [ServerClock] offset.
+     */
+    fun computeLiveProgressWithServerClock(
+        session: ClassSession,
+        serverClock: ServerClock,
+        deviceNowMillis: Long? = null
+    ): LiveSessionProgress? {
+        val adjustedNow = if (deviceNowMillis != null) {
+            serverClock.adjustedNowMillis(deviceNowMillis)
+        } else {
+            serverClock.adjustedNowMillis()
+        }
+        return computeLiveProgress(session, adjustedNow)
+    }
+
+    /**
+     * Returns true when a real class is currently live.
+     * Removed from live ONLY when:
+     * 1) Successful server sync reports a non-`LIVE_NOW` status (`NOT_HELD` / `UPCOMING`),
+     * 2) Instructor explicitly ended the session in BBB (`endedByInstructor == true`), or
+     * 3) Server clock passed `effectiveEnd + END_SAFETY_MARGIN_MILLIS`.
+     *
+     * User exit (`LEFT_BY_USER`) and `closingSent` NEVER hide a live class.
      */
     fun isLiveNow(session: ClassSession, nowMillis: Long): Boolean {
         if (session.isDryRun) return false
+        if (session.endedByInstructor) return false
         if (isEnded(session, nowMillis)) return false
         if (session.serverStatus == NodeRoomSessionState.NOT_HELD) return false
+        if (session.serverStatus == NodeRoomSessionState.UPCOMING) return false
         if (session.serverStatus == NodeRoomSessionState.LIVE_NOW) return true
         return isOngoing(session, nowMillis)
     }
@@ -152,6 +228,9 @@ object OngoingSessionPolicy {
             .firstOrNull { session ->
                 session.autoJoinEnabled &&
                     hasValidLiveJoinLink(session) &&
+                    session.userStatus != UserAttendanceStatus.ACTIVE_LISTENING &&
+                    session.userStatus != UserAttendanceStatus.JOINING &&
+                    session.userStatus != UserAttendanceStatus.LEFT_BY_USER &&
                     session.status != SessionStatus.ACTIVE_LISTENING &&
                     session.status != SessionStatus.JOINING &&
                     session.id !in alreadyAutoJoinedIds

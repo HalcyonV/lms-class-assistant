@@ -274,7 +274,9 @@ class LmsAssistantApp : Application() {
                 if (synced) {
                     container.lmsClient.serverClock.restoreOffset(savedOffset, markSynced = true)
                 }
-                container.repository.purgeInvalidLiveSessions()
+                container.repository.purgeInvalidLiveSessions(
+                    serverNowMillis = container.lmsClient.serverClock.adjustedNowMillis()
+                )
                 val settings = container.settingsStore.getCurrent()
                 ClassScheduler.refreshSnapshot(this@LmsAssistantApp, settings.autoJoinEnabled)
             } catch (e: CancellationException) {

@@ -65,6 +65,7 @@ import com.example.domain.MessageKind
 import com.example.domain.MessageTriggerEngine
 import com.example.domain.QuickCommentsDefaults
 import com.example.domain.SessionStatus
+import com.example.domain.UserAttendanceStatus
 import com.example.network.WebViewSessionPrepResult
 import com.example.scheduler.ClassScheduler
 import com.example.scheduler.WakeTestStatus
@@ -1161,8 +1162,8 @@ class SessionActivity : ComponentActivity() {
                                 closingLabel = "خسته نباشید ارسال شد"
                             )
                             if (!isWakeTestSession()) {
+                                // Sending closing message is a user chat flag ONLY; never marks class ended on server.
                                 app.container.repository.markClosingSent(classId)
-                                app.container.repository.updateSessionStatus(classId, SessionStatus.COMPLETED)
                             }
                             ClassAssistantService.updateStatus(
                                 this@SessionActivity,
@@ -1241,7 +1242,7 @@ class SessionActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             if (!isWakeTestSession() && classId.isNotBlank()) {
-                app.container.repository.updateSessionStatus(classId, SessionStatus.COMPLETED)
+                app.container.repository.markEndedByInstructor(classId)
             }
             app.container.repository.log(
                 LogCategory.SESSION,
@@ -1795,7 +1796,11 @@ class SessionActivity : ComponentActivity() {
 
         loadingTitleState.value = "در حال باز کردن صفحه جلسه..."
         loadingDetailState.value = BbbWebViewConfig.redactSensitiveUrl(joinUrl)
-        app.container.repository.updateSessionStatus(classId, SessionStatus.ACTIVE_LISTENING)
+        app.container.repository.updateUserAttendance(
+            classId,
+            UserAttendanceStatus.ACTIVE_LISTENING,
+            SessionStatus.ACTIVE_LISTENING
+        )
         loadStartedMillis = System.currentTimeMillis()
         val existingWv = webViewRef
         readyToLoadState.value = true

@@ -53,7 +53,8 @@ data class NodeRoomSession(
             joinUrl = url,
             sourceDateLabel = sourceDateLabel,
             status = SessionStatus.SCHEDULED,
-            serverStatus = state
+            serverStatus = state,
+            isSupplementary = isSupplementary
         )
     }
 }

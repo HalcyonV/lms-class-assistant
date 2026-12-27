@@ -15,6 +15,7 @@ import com.example.LmsAssistantApp
 import com.example.R
 import com.example.domain.LogCategory
 import com.example.domain.SessionStatus
+import com.example.domain.UserAttendanceStatus
 import com.example.scheduler.ClassScheduler
 import com.example.session.SessionActivity
 import kotlinx.coroutines.CoroutineScope
@@ -126,7 +127,11 @@ class ClassAssistantService : Service() {
                     serviceScope.launch {
                         val app = applicationContext as? LmsAssistantApp
                         if (classId != ClassScheduler.WAKE_TEST_CLASS_ID) {
-                            app?.container?.repository?.updateSessionStatus(classId, SessionStatus.ERROR)
+                            app?.container?.repository?.updateUserAttendance(
+                                classId,
+                                UserAttendanceStatus.ERROR,
+                                SessionStatus.ERROR
+                            )
                         }
                         app?.container?.repository?.log(
                             LogCategory.ERROR,
@@ -151,7 +156,11 @@ class ClassAssistantService : Service() {
 
                 serviceScope.launch {
                     val app = applicationContext as? LmsAssistantApp
-                    app?.container?.repository?.updateSessionStatus(classId, SessionStatus.JOINING)
+                    app?.container?.repository?.updateUserAttendance(
+                        classId,
+                        UserAttendanceStatus.JOINING,
+                        SessionStatus.JOINING
+                    )
                     app?.container?.repository?.log(
                         LogCategory.SESSION,
                         if (isManualMode) "ورود دستی به جلسه آغاز شد (پیام خودکار + فقط شنونده)." else "سرویس پیش‌زمینه برای ورود فقط‌شنونده به کلاس شروع به کار کرد.",
@@ -248,13 +257,11 @@ class ClassAssistantService : Service() {
         serviceScope.launch {
             val app = applicationContext as? LmsAssistantApp
             if (current.classId != null) {
-                app?.container?.repository?.updateSessionStatus(
-                    current.classId,
-                    if (current.closingSent) SessionStatus.COMPLETED else SessionStatus.CANCELLED
-                )
+                // User exit MUST NEVER mark the class COMPLETED or alter serverStatus!
+                app?.container?.repository?.markUserLeftSession(current.classId)
                 app?.container?.repository?.log(
                     LogCategory.SESSION,
-                    "سرویس دستیار با درخواست کاربر متوقف شد.",
+                    "کاربر از جلسه خارج شد (وضعیت کلاس در سرور دست‌نخورده ماند).",
                     classTitle = current.classTitle
                 )
             }
@@ -279,7 +286,8 @@ class ClassAssistantService : Service() {
         if (!targetClassId.isNullOrBlank() && targetClassId != ClassScheduler.WAKE_TEST_CLASS_ID) {
             serviceScope.launch {
                 val app = applicationContext as? LmsAssistantApp
-                app?.container?.repository?.updateSessionStatus(targetClassId, SessionStatus.COMPLETED)
+                // Only called on explicit instructor end confirmed in BBB
+                app?.container?.repository?.markEndedByInstructor(targetClassId)
             }
         }
 

@@ -252,10 +252,10 @@ class FinalStage7MidClassSyncTest {
             composeTestRule.onNodeWithTag("local_status_$expectedStableId")
                 .assertIsDisplayed()
                 .assertTextContains(SessionStatus.ACTIVE_LISTENING.labelFa, substring = true)
-            composeTestRule.onNodeWithText("سلام").assertIsDisplayed()
+            composeTestRule.onNodeWithText("سلام ارسال شد").assertIsDisplayed()
             composeTestRule.onNodeWithTag("join_session_button_$expectedStableId")
                 .assertIsDisplayed()
-                .assertTextContains("ورود فوری")
+                .assertTextContains("ورود به کلاس")
         } finally {
             db.close()
         }

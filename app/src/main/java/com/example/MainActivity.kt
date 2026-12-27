@@ -374,7 +374,8 @@ private fun LmsAssistantRoot(
                                     onScheduleWakeUpTest = viewModel::scheduleWakeUpTest,
                                     onCancelWakeUpTest = viewModel::cancelWakeUpTest,
                                     onToggleSessionAutoJoin = viewModel::toggleSessionAutoJoin,
-                                    onViewLogsClick = { selectedTab = AppTab.LOGS }
+                                    onViewLogsClick = { selectedTab = AppTab.LOGS },
+                                    serverClock = viewModel.serverClock
                                 )
 
                                 AppTab.LOGS -> LogsScreen(

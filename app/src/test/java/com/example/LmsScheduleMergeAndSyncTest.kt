@@ -380,7 +380,12 @@ class LmsScheduleMergeAndSyncTest {
 
                 val after = repo.getSessionById(id)
                 assertNotNull(after)
-                assertEquals("Local status $localStatus must NOT be overwritten by server sync", localStatus, after!!.status)
+                val expectedStatus = if (localStatus == SessionStatus.COMPLETED || localStatus == SessionStatus.CANCELLED) {
+                    SessionStatus.SCHEDULED
+                } else {
+                    localStatus
+                }
+                assertEquals("Local status $localStatus sync rule mismatch", expectedStatus, after!!.status)
                 assertEquals("Server status MUST update independently", NodeRoomSessionState.LIVE_NOW, after.serverStatus)
                 assertTrue(after.greetingSent)
                 assertTrue(after.closingSent)
@@ -389,7 +394,7 @@ class LmsScheduleMergeAndSyncTest {
 
                 // Direct serverStatus update must NOT change local status
                 repo.updateServerStatus(id, NodeRoomSessionState.NOT_HELD)
-                assertEquals(localStatus, repo.getSessionById(id)!!.status)
+                assertEquals(expectedStatus, repo.getSessionById(id)!!.status)
                 assertEquals(NodeRoomSessionState.NOT_HELD, repo.getSessionById(id)!!.serverStatus)
 
                 // Direct local status update must NOT change serverStatus

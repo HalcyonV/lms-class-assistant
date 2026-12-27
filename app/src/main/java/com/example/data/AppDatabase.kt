@@ -18,8 +18,10 @@ import com.example.domain.ClassSession
 import com.example.domain.LmsCalendarParser
 import com.example.domain.LogCategory
 import com.example.domain.NodeRoomSessionState
+import com.example.domain.OngoingSessionPolicy
 import com.example.domain.SessionStatus
 import com.example.domain.TwoSourceMergeResult
+import com.example.domain.UserAttendanceStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -36,7 +38,10 @@ data class ClassSessionEntity(
     val closingSent: Boolean,
     val isDryRun: Boolean,
     val autoJoinEnabled: Boolean = true,
-    val serverStatus: String = NodeRoomSessionState.UNKNOWN.name
+    val serverStatus: String = NodeRoomSessionState.UNKNOWN.name,
+    val userStatus: String = UserAttendanceStatus.IDLE.name,
+    val endedByInstructor: Boolean = false,
+    val isSupplementary: Boolean = false
 ) {
     fun toDomain() = ClassSession(
         id = id,
@@ -51,7 +56,11 @@ data class ClassSessionEntity(
         isDryRun = isDryRun,
         autoJoinEnabled = autoJoinEnabled,
         serverStatus = runCatching { NodeRoomSessionState.valueOf(serverStatus) }
-            .getOrDefault(NodeRoomSessionState.UNKNOWN)
+            .getOrDefault(NodeRoomSessionState.UNKNOWN),
+        userStatus = runCatching { UserAttendanceStatus.valueOf(userStatus) }
+            .getOrDefault(UserAttendanceStatus.IDLE),
+        endedByInstructor = endedByInstructor,
+        isSupplementary = isSupplementary
     )
 
     companion object {
@@ -67,7 +76,10 @@ data class ClassSessionEntity(
             closingSent = s.closingSent,
             isDryRun = s.isDryRun,
             autoJoinEnabled = s.autoJoinEnabled,
-            serverStatus = s.serverStatus.name
+            serverStatus = s.serverStatus.name,
+            userStatus = s.userStatus.name,
+            endedByInstructor = s.endedByInstructor,
+            isSupplementary = s.isSupplementary
         )
     }
 }
@@ -111,6 +123,15 @@ interface ClassSessionDao {
     @Query("UPDATE class_sessions SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: String, status: String)
 
+    @Query("UPDATE class_sessions SET userStatus = :userStatus, status = :status WHERE id = :id")
+    suspend fun updateUserAttendance(id: String, userStatus: String, status: String)
+
+    @Query("UPDATE class_sessions SET userStatus = 'LEFT_BY_USER', status = CASE WHEN endedByInstructor = 1 THEN status ELSE 'SCHEDULED' END WHERE id = :id")
+    suspend fun markUserLeftSession(id: String)
+
+    @Query("UPDATE class_sessions SET endedByInstructor = 1, status = 'COMPLETED' WHERE id = :id")
+    suspend fun markEndedByInstructor(id: String)
+
     @Query("UPDATE class_sessions SET serverStatus = :serverStatus WHERE id = :id")
     suspend fun updateServerStatus(id: String, serverStatus: String)
 
@@ -144,7 +165,7 @@ interface ActivityLogDao {
 
 @Database(
     entities = [ClassSessionEntity::class, ActivityLogEntity::class],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -164,6 +185,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE class_sessions ADD COLUMN userStatus TEXT NOT NULL DEFAULT 'IDLE'")
+                db.execSQL("ALTER TABLE class_sessions ADD COLUMN endedByInstructor INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE class_sessions ADD COLUMN isSupplementary INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -173,7 +207,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lms_assistant.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { INSTANCE = it }
             }
         }
     }
@@ -239,13 +273,36 @@ class LocalRepository(private val db: AppDatabase) {
             val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
             val existing = existingMap[session.id] ?: hex?.let { existingByHex[it] }
             val kept = if (existing != null) {
+                val existingLocalStatus = runCatching { SessionStatus.valueOf(existing.status) }
+                    .getOrDefault(session.status)
+                val existingUserStatus = runCatching { UserAttendanceStatus.valueOf(existing.userStatus) }
+                    .getOrDefault(session.userStatus)
+                // Sticky non-instructor COMPLETED/CANCELLED MUST NOT block a fresh LIVE_NOW sync
+                val resolvedLocalStatus = if (
+                    session.serverStatus == NodeRoomSessionState.LIVE_NOW &&
+                    !existing.endedByInstructor &&
+                    (existingLocalStatus == SessionStatus.COMPLETED || existingLocalStatus == SessionStatus.CANCELLED)
+                ) {
+                    SessionStatus.SCHEDULED
+                } else {
+                    existingLocalStatus
+                }
+                val stableIdFromHex = hex?.let { LmsCalendarParser.stableSessionIdFromHex(it) }
+                val resolvedId = if (stableIdFromHex != null && existing.id == stableIdFromHex) {
+                    existing.id
+                } else {
+                    session.id
+                }
                 session.copy(
+                    id = resolvedId,
                     greetingSent = existing.greetingSent,
                     closingSent = existing.closingSent,
                     autoJoinEnabled = existing.autoJoinEnabled,
-                    status = runCatching { SessionStatus.valueOf(existing.status) }
-                        .getOrDefault(session.status),
-                    serverStatus = session.serverStatus
+                    status = resolvedLocalStatus,
+                    serverStatus = session.serverStatus,
+                    userStatus = existingUserStatus,
+                    endedByInstructor = existing.endedByInstructor,
+                    isSupplementary = session.isSupplementary || existing.isSupplementary
                 )
             } else {
                 session
@@ -262,6 +319,18 @@ class LocalRepository(private val db: AppDatabase) {
 
     suspend fun updateSessionStatus(id: String, status: SessionStatus) {
         db.classSessionDao().updateStatus(id, status.name)
+    }
+
+    suspend fun updateUserAttendance(id: String, userStatus: UserAttendanceStatus, status: SessionStatus) {
+        db.classSessionDao().updateUserAttendance(id, userStatus.name, status.name)
+    }
+
+    suspend fun markUserLeftSession(id: String) {
+        db.classSessionDao().markUserLeftSession(id)
+    }
+
+    suspend fun markEndedByInstructor(id: String) {
+        db.classSessionDao().markEndedByInstructor(id)
     }
 
     suspend fun updateServerStatus(id: String, serverStatus: NodeRoomSessionState) {
@@ -301,11 +370,21 @@ class LocalRepository(private val db: AppDatabase) {
         db.activityLogDao().clearAll()
     }
 
-    suspend fun purgeInvalidLiveSessions() {
+    suspend fun purgeInvalidLiveSessions(serverNowMillis: Long = 0L) {
         val existing = db.classSessionDao().getLiveSessions()
         val invalid = existing.filter { entity ->
-            LmsCalendarParser.extractNormalizedSessionHex(entity.joinUrl) == null ||
+            val badUrl = LmsCalendarParser.extractNormalizedSessionHex(entity.joinUrl) == null ||
                 entity.joinUrl.contains("testroom", ignoreCase = true)
+            if (badUrl || entity.endedByInstructor) {
+                true
+            } else if (serverNowMillis > 0L) {
+                val domain = entity.toDomain()
+                val effectiveEnd = OngoingSessionPolicy.effectiveEndTimeMillis(domain)
+                domain.startTimeMillis > 0L && effectiveEnd > 0L &&
+                    serverNowMillis >= effectiveEnd + OngoingSessionPolicy.END_SAFETY_MARGIN_MILLIS
+            } else {
+                false
+            }
         }
         if (invalid.isNotEmpty()) {
             val valid = existing.filterNot { it in invalid }

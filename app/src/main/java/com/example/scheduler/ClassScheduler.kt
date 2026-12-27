@@ -100,7 +100,11 @@ object ClassScheduler {
         lateGraceMillis: Long = LATE_JOIN_GRACE_MILLIS
     ): Long? {
         if (session.isDryRun || !session.autoJoinEnabled) return null
-        if (session.status == SessionStatus.COMPLETED || session.status == SessionStatus.CANCELLED) return null
+        if (session.endedByInstructor ||
+            session.status == SessionStatus.COMPLETED ||
+            session.status == SessionStatus.CANCELLED ||
+            session.userStatus == com.example.domain.UserAttendanceStatus.LEFT_BY_USER
+        ) return null
         if (session.endTimeMillis > 0L && session.endTimeMillis <= nowMillis) return null
         if (session.startTimeMillis <= 0L) return null
         // Past class (already started more than lateGraceMillis ago): never trigger an immediate surprise alarm!

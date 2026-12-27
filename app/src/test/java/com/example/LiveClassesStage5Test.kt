@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.domain.AppSettings
 import com.example.domain.ClassSession
 import com.example.domain.NodeRoomSessionState
@@ -134,11 +135,18 @@ class LiveClassesStage5Test {
         composeTestRule.onNodeWithTag("local_status_ui_live_1")
             .assertIsDisplayed()
             .assertTextContains("محلی: ${SessionStatus.ACTIVE_LISTENING.labelFa}")
-        composeTestRule.onNodeWithText("سلام").assertIsDisplayed()
-        composeTestRule.onNodeWithText("خسته نباشید").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("join_session_button_ui_live_1")
+        composeTestRule.onNodeWithTag("greeting_sent_badge_ui_live_1")
+            .performScrollTo()
             .assertIsDisplayed()
-            .assertTextContains("ورود فوری")
+            .assertTextContains("سلام ارسال شد")
+        composeTestRule.onNodeWithTag("closing_sent_badge_ui_live_1")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains("خسته نباشید")
+        composeTestRule.onNodeWithTag("join_session_button_ui_live_1")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains("ورود به کلاس")
             .performClick()
 
         assertEquals("ui_live_1", joinedId)
@@ -290,7 +298,7 @@ class LiveClassesStage5Test {
             id = "ended_time",
             title = "آمار",
             startTimeMillis = baseNow - 2 * 60 * 60_000L,
-            endTimeMillis = baseNow - 1_000L,
+            endTimeMillis = baseNow - 11 * 60_000L,
             joinUrl = joinFastUrl(hex1, 3),
             serverStatus = NodeRoomSessionState.LIVE_NOW,
             status = SessionStatus.SCHEDULED,

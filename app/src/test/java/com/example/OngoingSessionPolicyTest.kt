@@ -97,22 +97,32 @@ class OngoingSessionPolicyTest {
     }
 
     @Test
-    fun `truly ended completed and cancelled classes are never visible or auto-joined`() {
+    fun `instructor-ended and expired classes are hidden while user-exited ongoing class stays visible without auto-join`() {
         val now = baseTime + 3 * hour
         val endedExplicit = makeClass("ended", start = baseTime, end = baseTime + 2 * hour)
         val endedAtBoundary = makeClass("ended_exact", start = baseTime, end = now)
-        val completed = makeClass("completed", start = now - 30 * minute, end = now + hour, status = SessionStatus.COMPLETED)
-        val cancelled = makeClass("cancelled", start = now - 30 * minute, end = now + hour, status = SessionStatus.CANCELLED)
+        val endedByInstructor = makeClass(
+            "instructor_ended",
+            start = now - 30 * minute,
+            end = now + hour,
+            status = SessionStatus.COMPLETED
+        ).copy(endedByInstructor = true)
+        val userExitedStickyCompleted = makeClass(
+            "user_left_sticky",
+            start = now - 30 * minute,
+            end = now + hour,
+            status = SessionStatus.COMPLETED
+        ).copy(userStatus = com.example.domain.UserAttendanceStatus.LEFT_BY_USER)
         val activeFuture = makeClass("future", start = now + hour, end = now + 3 * hour)
 
         val visible = OngoingSessionPolicy.filterVisibleSessions(
-            listOf(endedExplicit, endedAtBoundary, completed, cancelled, activeFuture),
+            listOf(endedExplicit, endedAtBoundary, endedByInstructor, userExitedStickyCompleted, activeFuture),
             now
         )
-        assertEquals(listOf("future"), visible.map { it.id })
+        assertEquals(listOf("user_left_sticky", "future"), visible.map { it.id })
 
         val candidate = OngoingSessionPolicy.findOngoingAutoJoinCandidate(
-            sessions = listOf(endedExplicit, endedAtBoundary, completed, cancelled, activeFuture),
+            sessions = listOf(endedExplicit, endedAtBoundary, endedByInstructor, userExitedStickyCompleted, activeFuture),
             globalAutoJoinEnabled = true,
             nowMillis = now
         )

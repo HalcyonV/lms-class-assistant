@@ -65,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val schedulerSnapshot: StateFlow<SchedulerSnapshot> = ClassScheduler.snapshotFlow
     val wakeTestSnapshot: StateFlow<WakeTestSnapshot> = ClassScheduler.wakeTestFlow
     val latestDiagnosticText: StateFlow<String?> = container.latestDiagnosticText
+    val serverClock: com.example.domain.ServerClock get() = container.lmsClient.serverClock
 
     private val _hasCredentials = MutableStateFlow(container.credentialVault.hasCredentials())
     val hasCredentials: StateFlow<Boolean> = _hasCredentials.asStateFlow()

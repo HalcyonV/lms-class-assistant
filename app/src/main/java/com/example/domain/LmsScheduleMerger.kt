@@ -170,7 +170,8 @@ object LmsScheduleMerger {
                 joinUrl = url,
                 sourceDateLabel = nr.sourceDateLabel,
                 status = SessionStatus.SCHEDULED,
-                serverStatus = nr.state
+                serverStatus = nr.state,
+                isSupplementary = nr.isSupplementary
             )
 
             val existing = byHex[hex]
@@ -196,7 +197,8 @@ object LmsScheduleMerger {
                     joinUrl = chosenUrl,
                     sourceDateLabel = incoming.sourceDateLabel.ifBlank { existing.sourceDateLabel },
                     status = SessionStatus.SCHEDULED,
-                    serverStatus = resolvedServerStatus
+                    serverStatus = resolvedServerStatus,
+                    isSupplementary = existing.isSupplementary || incoming.isSupplementary
                 )
             }
         }
@@ -274,7 +276,8 @@ object LmsScheduleMerger {
                 joinUrl = chosenUrl,
                 sourceDateLabel = resolvedDateLabel,
                 status = SessionStatus.SCHEDULED,
-                serverStatus = resolvedServerStatus
+                serverStatus = resolvedServerStatus,
+                isSupplementary = existing.isSupplementary || normalizedToday.isSupplementary
             )
         }
 

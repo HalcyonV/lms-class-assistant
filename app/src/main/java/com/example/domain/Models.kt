@@ -9,6 +9,18 @@ enum class SessionStatus(val labelFa: String) {
     ERROR("خطا")
 }
 
+/**
+ * Tracks the user's own attendance lifecycle independently from the server's class status.
+ * Leaving a class sets [LEFT_BY_USER] and must NEVER mark the class ended on the server.
+ */
+enum class UserAttendanceStatus(val labelFa: String) {
+    IDLE("وارد نشده"),
+    JOINING("در حال اتصال"),
+    ACTIVE_LISTENING("فعال (فقط شنونده)"),
+    LEFT_BY_USER("خارج شده‌اید"),
+    ERROR("خطا")
+}
+
 enum class AlarmScheduleType {
     EXACT,
     INEXACT,
@@ -55,7 +67,10 @@ data class ClassSession(
     val closingSent: Boolean = false,
     val isDryRun: Boolean = false,
     val autoJoinEnabled: Boolean = true,
-    val serverStatus: NodeRoomSessionState = NodeRoomSessionState.UNKNOWN
+    val serverStatus: NodeRoomSessionState = NodeRoomSessionState.UNKNOWN,
+    val userStatus: UserAttendanceStatus = UserAttendanceStatus.IDLE,
+    val endedByInstructor: Boolean = false,
+    val isSupplementary: Boolean = false
 )
 
 data class ActivityLogEntry(
