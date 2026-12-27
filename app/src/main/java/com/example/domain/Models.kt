@@ -54,7 +54,8 @@ data class ClassSession(
     val greetingSent: Boolean = false,
     val closingSent: Boolean = false,
     val isDryRun: Boolean = false,
-    val autoJoinEnabled: Boolean = true
+    val autoJoinEnabled: Boolean = true,
+    val serverStatus: NodeRoomSessionState = NodeRoomSessionState.UNKNOWN
 )
 
 data class ActivityLogEntry(
@@ -118,8 +119,8 @@ data class AppSettings(
 
 data class CalendarParserConfig(
     val eventRowSelector: String = ".dattime, .calendar-event, .fc-event, [data-event-id]",
-    val titleSelector: String = ".event-title, .fc-title, .title, a[href*='/jaam/joinfuture/']",
-    val linkSelector: String = "a[href*='/jaam/joinfuture/'], a[href*='/jaam/testroom'], a[href*='bigbluebutton'], a[href*='html5client']",
+    val titleSelector: String = ".event-title, .fc-title, .title, a[href*='/jaam/joinfuture/'], a[href*='/jaam/joinfast/']",
+    val linkSelector: String = "a[href*='/jaam/joinfuture/'], a[href*='/jaam/joinfast/'], a[href*='/jaam/testroom'], a[href*='bigbluebutton'], a[href*='html5client']",
     val dateSelector: String = ".date, .event-date, [data-date], time, h1, h2, h3, h4"
 )
 

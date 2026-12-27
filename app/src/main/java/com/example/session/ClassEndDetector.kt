@@ -142,6 +142,7 @@ class ClassEndDetector(
             if (scheme != "https" || host != "lms3.ui.ac.ir") return false
             val path = uri.rawPath.orEmpty().lowercase()
             if (path.contains("/jaam/joinfuture/") ||
+                path.contains("/jaam/joinfast/") ||
                 path.contains("/jaam/testroom") ||
                 path.contains("/bigbluebutton/") ||
                 path.contains("html5client")

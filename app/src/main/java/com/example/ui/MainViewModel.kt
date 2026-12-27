@@ -2,12 +2,16 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.LmsAssistantApp
 import com.example.domain.ActivityLogEntry
 import com.example.domain.AppSettings
+import com.example.domain.AppUpdateBannerState
+import com.example.domain.AppUpdatePolicy
 import com.example.domain.BedtimeReadinessEvaluator
 import com.example.domain.BedtimeReadinessReport
 import com.example.domain.CalendarParserConfig
@@ -18,6 +22,8 @@ import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
 import com.example.domain.OperationMode
 import com.example.domain.SchedulerSnapshot
+import com.example.domain.UpdateBannerKind
+import com.example.network.AppUpdateCheckResult
 import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
 import com.example.scheduler.WakeTestSnapshot
@@ -31,7 +37,7 @@ import kotlinx.coroutines.launch
 
 sealed class SyncBannerState {
     data object Idle : SyncBannerState()
-    data object Syncing : SyncBannerState()
+    data class Syncing(val messageFa: String = "در حال دریافت برنامه...") : SyncBannerState()
     data class Success(val messageFa: String) : SyncBannerState()
     data class Error(
         val stepFa: String,
@@ -78,8 +84,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _bedtimeReadiness = MutableStateFlow(buildReadinessReport())
     val bedtimeReadiness: StateFlow<BedtimeReadinessReport> = _bedtimeReadiness.asStateFlow()
 
+    private val _updateBannerState = MutableStateFlow(AppUpdateBannerState())
+    val updateBannerState: StateFlow<AppUpdateBannerState> = _updateBannerState.asStateFlow()
+
     init {
         refreshPermissionAndAlarmSnapshot()
+        checkForAppUpdate()
+    }
+
+    fun checkForAppUpdate() {
+        viewModelScope.launch {
+            val result = container.updateChecker.checkForUpdate()
+            if (result is AppUpdateCheckResult.Available) {
+                val dismissed = container.settingsStore.getDismissedUpdateVersionCode()
+                _updateBannerState.value = AppUpdatePolicy.evaluate(
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    remote = result.info,
+                    dismissedVersionCode = dismissed
+                )
+            } else {
+                _updateBannerState.value = AppUpdateBannerState(kind = UpdateBannerKind.NONE)
+            }
+        }
+    }
+
+    fun dismissUpdateBanner(versionCode: Int) {
+        val current = _updateBannerState.value
+        if (current.kind != UpdateBannerKind.OPTIONAL || current.remoteVersionCode != versionCode) {
+            return
+        }
+        _updateBannerState.value = AppUpdateBannerState(kind = UpdateBannerKind.NONE)
+        viewModelScope.launch {
+            container.settingsStore.setDismissedUpdateVersionCode(versionCode)
+        }
+    }
+
+    fun createDownloadIntent(rawUrl: String): Intent {
+        val safeUrl = AppUpdatePolicy.resolveSafeDownloadUrl(rawUrl)
+        return Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
     }
 
     private fun buildReadinessReport(): BedtimeReadinessReport {
@@ -155,9 +199,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshSchedule(useWebViewCookiesFirst: Boolean = true) {
+    fun refreshSchedule(
+        useWebViewCookiesFirst: Boolean = true,
+        syncingMessageFa: String = "در حال دریافت برنامه..."
+    ) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState.Syncing
+            _syncState.value = SyncBannerState.Syncing(syncingMessageFa)
             val creds = container.credentialVault.load()
             val currentSettings = container.settingsStore.getCurrent()
 
@@ -174,7 +221,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun parseCapturedWebViewCalendar(html: String) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState.Syncing
+            _syncState.value = SyncBannerState.Syncing()
             val currentSettings = container.settingsStore.getCurrent()
             val result = container.lmsClient.parseCalendarHtmlDirectly(
                 html = html,
@@ -373,23 +420,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun launchLiveSessionNow(session: ClassSession) {
-        val isManual = settings.value.operationMode == OperationMode.MANUAL_AUTO_CHAT
         val isTestRoom = session.id == ClassScheduler.WAKE_TEST_CLASS_ID || session.id == "ui_lms_testroom"
-        val isLateJoin = !isTestRoom && OngoingSessionPolicy.isLateJoin(
-            startTimeMillis = session.startTimeMillis,
-            nowMillis = System.currentTimeMillis()
-        )
-        val intent = Intent(app, ClassAssistantService::class.java).apply {
-            action = ClassAssistantService.ACTION_START_SESSION
-            putExtra(ClassScheduler.EXTRA_CLASS_ID, session.id)
-            putExtra(ClassScheduler.EXTRA_CLASS_TITLE, session.title)
-            putExtra(ClassScheduler.EXTRA_JOIN_URL, session.joinUrl)
-            putExtra(ClassScheduler.EXTRA_START_TIME, session.startTimeMillis)
-            putExtra(ClassScheduler.EXTRA_END_TIME, session.endTimeMillis)
-            putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManual)
-            putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
+        val isManual = settings.value.operationMode == OperationMode.MANUAL_AUTO_CHAT
+        viewModelScope.launch {
+            val check = container.lmsClient.withSessionLock {
+                val latestSession = if (isTestRoom) {
+                    session
+                } else {
+                    container.repository.getSessionById(session.id) ?: session
+                }
+                val serverNow = container.lmsClient.serverClock.adjustedNowMillis()
+                OngoingSessionPolicy.validateLiveJoinAttempt(
+                    session = latestSession,
+                    serverClock = container.lmsClient.serverClock,
+                    nowMillis = serverNow,
+                    allowTestRoom = isTestRoom
+                )
+            }
+
+            when (check) {
+                is OngoingSessionPolicy.LiveJoinCheckResult.NeedsQuickRefresh -> {
+                    val alreadySyncing = _syncState.value is SyncBannerState.Syncing
+                    val stepLabel = if (check.isEnded) "جلسه پایان یافته" else "نبود لینک زنده"
+                    _syncState.value = SyncBannerState.Error(
+                        stepFa = stepLabel,
+                        messageFa = check.reasonFa,
+                        details = null,
+                        suggestInteractiveLogin = false,
+                        suggestViewReport = false
+                    )
+                    container.repository.log(
+                        LogCategory.SESSION,
+                        check.reasonFa,
+                        classTitle = session.title
+                    )
+                    if (!alreadySyncing) {
+                        refreshSchedule(
+                            useWebViewCookiesFirst = true,
+                            syncingMessageFa = check.reasonFa
+                        )
+                    }
+                }
+                is OngoingSessionPolicy.LiveJoinCheckResult.ReadyToJoin -> {
+                    val target = check.session
+                    val intent = Intent(app, ClassAssistantService::class.java).apply {
+                        action = ClassAssistantService.ACTION_START_SESSION
+                        putExtra(ClassScheduler.EXTRA_CLASS_ID, target.id)
+                        putExtra(ClassScheduler.EXTRA_CLASS_TITLE, target.title)
+                        putExtra(ClassScheduler.EXTRA_JOIN_URL, target.joinUrl)
+                        putExtra(ClassScheduler.EXTRA_START_TIME, target.startTimeMillis)
+                        putExtra(ClassScheduler.EXTRA_END_TIME, target.endTimeMillis)
+                        putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManual)
+                        putExtra(ClassScheduler.EXTRA_LATE_JOIN, check.isLateJoin)
+                    }
+                    try {
+                        ContextCompat.startForegroundService(app, intent)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val errorMsg = "امکان باز کردن جلسه فراهم نشد (${e.javaClass.simpleName}). لطفاً دوباره تلاش کنید."
+                        _syncState.value = SyncBannerState.Error(
+                            stepFa = "ورود به جلسه",
+                            messageFa = errorMsg,
+                            details = e.message,
+                            suggestInteractiveLogin = false
+                        )
+                        container.repository.log(
+                            LogCategory.ERROR,
+                            errorMsg,
+                            classTitle = target.title
+                        )
+                    }
+                }
+            }
         }
-        ContextCompat.startForegroundService(app, intent)
     }
 
     fun toggleSessionAutoJoin(session: ClassSession, enabled: Boolean) {
@@ -553,7 +657,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stopActiveService()
             ClassScheduler.cancelAllWork(app)
             container.credentialVault.clear()
-            container.lmsClient.clearSessionCookies()
+            container.lmsClient.clearSessionCookiesSafely()
             container.repository.clearAllSessions()
             container.clearDiagnostic()
             container.settingsStore.resetLastSync()

@@ -683,6 +683,163 @@ class LmsCalendarParserTest {
             assertFalse(s.joinUrl.contains("testroom", ignoreCase = true))
         }
     }
+
+    @Test
+    fun `parses both joinfuture and joinfast with uppercase and lowercase hex and preserves verbatim href`() {
+        val upperHex = "A1B2C3D4E5F6071890ABCDEF12345601"
+        val lowerHex = "b1b2c3d4e5f6071890abcdef12345602"
+        val mixedHex = "C1b2C3d4E5f6071890AbCdEf12345603"
+        val html = """
+            <!DOCTYPE html>
+            <html lang="fa" dir="rtl">
+              <body>
+                <header><a href="/logout">خروج</a></header>
+                <main>
+                  <div class="day-section">
+                    <h4>یک‌شنبه - 6 دی ماه 1405</h4>
+                    <div class="dattime">
+                      <a href="/jaam/joinfuture/$upperHex">
+                        اندیشه اسلامی 2 06-جلسه 15 » شروع از ساعت 08:00 در کلاس اندیشه اسلامی 2 06
+                      </a>
+                    </div>
+                    <div class="dattime">
+                      <a href="/jaam/joinfast/$lowerHex/45678">
+                        ورزش 1 برادران 11-جلسه 15 » شروع از ساعت 10:00 در کلاس ورزش 1 برادران 11
+                      </a>
+                    </div>
+                    <div class="dattime">
+                      <a href="jaam/joinfast/$mixedHex/99">
+                        آزمایشگاه برق 01-جلسه 8 » شروع از ساعت 14:00 در کلاس آزمایشگاه برق 01
+                      </a>
+                    </div>
+                  </div>
+                </main>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val result = LmsCalendarParser(nowProvider = { fixedNowMillis }).parse(html)
+        assertTrue("Expected Success but got $result", result is CalendarParseResult.Success)
+        val sessions = (result as CalendarParseResult.Success).sessions
+        assertEquals(3, sessions.size)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfuture/$upperHex", sessions[0].joinUrl)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$lowerHex/45678", sessions[1].joinUrl)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$mixedHex/99", sessions[2].joinUrl)
+        assertEquals(
+            LmsCalendarParser.stableSessionIdFromHex(upperHex.lowercase()),
+            sessions[0].id
+        )
+        assertEquals(
+            LmsCalendarParser.stableSessionIdFromHex(lowerHex.lowercase()),
+            sessions[1].id
+        )
+        assertEquals(
+            LmsCalendarParser.stableSessionIdFromHex(mixedHex.lowercase()),
+            sessions[2].id
+        )
+    }
+
+    @Test
+    fun `keeps session id identical when link changes from joinfuture to joinfast or trailing number or hex case changes`() {
+        val hexUpper = "1234567890ABCDEF1234567890ABCDEF"
+        val hexLower = hexUpper.lowercase()
+
+        fun htmlFor(href: String, hour: String) = """
+            <html dir="rtl"><body>
+              <header><a href="/logout">خروج</a></header>
+              <main>
+                <h4>یک‌شنبه - 6 دی ماه 1405</h4>
+                <div class="dattime">
+                  <a href="$href">الگوریتم 01-جلسه 12 » شروع از ساعت $hour در کلاس الگوریتم 01</a>
+                </div>
+              </main>
+            </body></html>
+        """.trimIndent()
+
+        val parser = LmsCalendarParser(nowProvider = { fixedNowMillis })
+        val s1 = (parser.parse(htmlFor("/jaam/joinfuture/$hexUpper", "08:00")) as CalendarParseResult.Success).sessions.single()
+        val s2 = (parser.parse(htmlFor("/jaam/joinfuture/$hexLower", "09:00")) as CalendarParseResult.Success).sessions.single()
+        val s3 = (parser.parse(htmlFor("/jaam/joinfast/$hexUpper/101", "08:00")) as CalendarParseResult.Success).sessions.single()
+        val s4 = (parser.parse(htmlFor("/jaam/joinfast/$hexLower/99999", "10:30")) as CalendarParseResult.Success).sessions.single()
+
+        assertEquals(s1.id, s2.id)
+        assertEquals(s1.id, s3.id)
+        assertEquals(s1.id, s4.id)
+        // Verbatim href preserved for every variant
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfuture/$hexUpper", s1.joinUrl)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfuture/$hexLower", s2.joinUrl)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$hexUpper/101", s3.joinUrl)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$hexLower/99999", s4.joinUrl)
+    }
+
+    @Test
+    fun `deduplicates by normalized hex replaces joinfuture with latest joinfast and never downgrades`() {
+        val hexLower = "abcdef0123456789abcdef0123456789"
+        val hexUpper = hexLower.uppercase()
+        val html = """
+            <html dir="rtl"><body>
+              <header><a href="/logout">خروج</a></header>
+              <main>
+                <h4>یک‌شنبه - 6 دی ماه 1405</h4>
+                <div class="dattime">
+                  <a href="/jaam/joinfuture/$hexUpper">ریاضی عمومی 01-جلسه 5 » شروع از ساعت 08:00 در کلاس ریاضی عمومی 01</a>
+                </div>
+                <div class="dattime">
+                  <a href="/jaam/joinfast/$hexLower/111">ریاضی عمومی 01-جلسه 5 » شروع از ساعت 08:00 در کلاس ریاضی عمومی 01</a>
+                </div>
+                <div class="dattime">
+                  <a href="/jaam/joinfast/$hexUpper/222">ریاضی عمومی 01-جلسه 5 » شروع از ساعت 08:00 در کلاس ریاضی عمومی 01</a>
+                </div>
+                <div class="dattime">
+                  <a href="/jaam/joinfuture/$hexLower">ریاضی عمومی 01-جلسه 5 » شروع از ساعت 08:00 در کلاس ریاضی عمومی 01</a>
+                </div>
+              </main>
+            </body></html>
+        """.trimIndent()
+
+        val result = LmsCalendarParser(nowProvider = { fixedNowMillis }).parse(html)
+        assertTrue(result is CalendarParseResult.Success)
+        val sessions = (result as CalendarParseResult.Success).sessions
+        assertEquals(1, sessions.size)
+        assertEquals(LmsCalendarParser.stableSessionIdFromHex(hexLower), sessions[0].id)
+        // Latest joinfast wins and keeps exact href verbatim (not downgraded by later joinfuture)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$hexUpper/222", sessions[0].joinUrl)
+    }
+
+    @Test
+    fun `rejects testroom menu links and malformed joinfast links while recognizing nested joinfast in empty day check`() {
+        val hex = "deadbeef01234567deadbeef01234567"
+        val html = """
+            <html dir="rtl"><body>
+              <header>
+                <nav>
+                  <a href="/logout">خروج</a>
+                  <a href="/jaam/joinfast/$hex/1">اندیشه اسلامی 1-جلسه 1 » شروع از ساعت 08:00 در کلاس 1</a>
+                </nav>
+              </header>
+              <main>
+                <div class="day-section">
+                  <h4>یک‌شنبه - 6 دی ماه 1405</h4>
+                  <!-- Container holding nested joinfast link must NOT be counted as an empty day even if it includes empty-day wording -->
+                  <div class="wrapper">هیچ رخداد آنلاینی در این روز یافت نشد <a href="/jaam/joinfast/$hex/77">الگوریتم 01-جلسه 12 » شروع از ساعت 10:00 در کلاس الگوریتم 01</a></div>
+                  <a href="/jaam/testroom">جلسه تست برگزاری</a>
+                  <a href="../jaam/testroom">جلسه تست</a>
+                  <a href="/jaam/joinfast/$hex/88">جلسه تست برگزاری</a>
+                  <a href="/jaam/joinfast/short123/99">«کلاس ناقص-جلسه 2» شروع از ساعت 12:00 در کلاس 2</a>
+                  <a href="/jaam/joinfast/$hex/notdigits">«کلاس پسوند بد-جلسه 3» شروع از ساعت 13:00 در کلاس 3</a>
+                  <a href="/jaam/joinfuture/$hex/55">«کلاس پسوند اضافه-جلسه 4» شروع از ساعت 14:00 در کلاس 4</a>
+                </div>
+              </main>
+            </body></html>
+        """.trimIndent()
+
+        val result = LmsCalendarParser(nowProvider = { fixedNowMillis }).parse(html)
+        assertTrue("Expected Success but got $result", result is CalendarParseResult.Success)
+        val success = result as CalendarParseResult.Success
+        assertEquals(0, success.emptyDaysFound)
+        assertEquals(1, success.sessions.size)
+        assertEquals("https://lms3.ui.ac.ir/jaam/joinfast/$hex/77", success.sessions[0].joinUrl)
+        assertFalse(success.sessions[0].title.contains("جلسه تست"))
+        assertFalse(success.sessions[0].title.contains("خروج"))
+    }
 }
-
-

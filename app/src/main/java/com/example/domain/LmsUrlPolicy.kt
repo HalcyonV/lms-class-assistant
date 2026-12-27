@@ -14,6 +14,7 @@ object LmsUrlPolicy {
     const val OFFICIAL_LMS_BASE_URL = "https://lms3.ui.ac.ir"
     const val OFFICIAL_DASHBOARD_URL = "https://lms3.ui.ac.ir/"
     const val OFFICIAL_CALENDAR_URL = "https://lms3.ui.ac.ir/pages/calendar/"
+    const val OFFICIAL_NODEROOMS_URL = "https://lms3.ui.ac.ir/pages/noderooms"
     const val OFFICIAL_TEST_ROOM_URL = "https://lms3.ui.ac.ir/jaam/testroom"
 
     private val ALLOWED_BASE_DOMAIN = ".ui.ac.ir"

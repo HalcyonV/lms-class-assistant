@@ -40,6 +40,36 @@ object JalaliDateConverter {
         return JALALI_MONTH_NAMES.getOrElse(month - 1) { "" }
     }
 
+    /**
+     * Resolves a Persian month name (with optional Arabic variants or «آ»/«ا») to 1..12.
+     */
+    fun monthNumberFromPersianName(rawName: String): Int? {
+        val norm = PersianTextUtils.normalizePersianForMatch(rawName)
+        return MONTH_NAME_TO_NUMBER.firstOrNull { it.first == norm }?.second
+    }
+
+    /**
+     * Expands a 2-digit Jalali year (e.g. 05 -> 1405, 99 -> 1399) or validates a 4-digit year.
+     */
+    fun normalizeJalaliYear(rawYear: Int): Int? = when {
+        rawYear in 1300..1500 -> rawYear
+        rawYear in 0..69 -> 1400 + rawYear
+        rawYear in 70..99 -> 1300 + rawYear
+        else -> null
+    }
+
+    /**
+     * Validates a Jalali date accurately using round-trip conversion (handles leap Esfand).
+     */
+    fun isValidJalaliDate(year: Int, month: Int, day: Int): Boolean {
+        if (year !in 1300..1500 || month !in 1..12 || day !in 1..31) return false
+        if (month in 7..11 && day > 30) return false
+        if (month == 12 && day > 30) return false
+        val g = jalaliToGregorian(year, month, day)
+        val back = gregorianToJalali(g.year, g.month, g.day)
+        return back.year == year && back.month == month && back.day == day
+    }
+
     fun dayOfWeekName(calendarDayOfWeek: Int): String = when (calendarDayOfWeek) {
         Calendar.SATURDAY -> "شنبه"
         Calendar.SUNDAY -> "یکشنبه"

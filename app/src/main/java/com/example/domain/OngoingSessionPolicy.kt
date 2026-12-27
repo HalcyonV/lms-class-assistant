@@ -57,21 +57,89 @@ object OngoingSessionPolicy {
     }
 
     /**
-     * Filters out truly ended/cancelled classes while keeping ongoing and upcoming sessions,
-     * sorted chronologically by start time.
+     * Evaluates whether joining now is late using the server-adjusted clock
+     * (safely falls back to the device clock when no valid server `Date` header was received).
+     */
+    fun isLateJoinWithServerClock(
+        startTimeMillis: Long,
+        serverClock: ServerClock,
+        deviceNowMillis: Long? = null,
+        thresholdMillis: Long = LATE_JOIN_THRESHOLD_MILLIS
+    ): Boolean {
+        val adjustedNow = if (deviceNowMillis != null) {
+            serverClock.adjustedNowMillis(deviceNowMillis)
+        } else {
+            serverClock.adjustedNowMillis()
+        }
+        return isLateJoin(
+            startTimeMillis = startTimeMillis,
+            nowMillis = adjustedNow,
+            thresholdMillis = thresholdMillis
+        )
+    }
+
+    /**
+     * Returns true only when [session] carries a valid strict Stage 1 `joinfuture`/`joinfast` URL
+     * and is not a `testroom` link.
+     */
+    fun hasValidLiveJoinLink(session: ClassSession): Boolean {
+        val url = session.joinUrl.trim()
+        if (url.isEmpty()) return false
+        if (url.contains("testroom", ignoreCase = true)) return false
+        return LmsCalendarParser.extractNormalizedSessionHex(url) != null
+    }
+
+    /**
+     * Returns true when a real class is currently live (either explicitly reported as `LIVE_NOW`
+     * by the server and not locally/temporally ended, or within its active start..end window
+     * when not marked `NOT_HELD`).
+     */
+    fun isLiveNow(session: ClassSession, nowMillis: Long): Boolean {
+        if (session.isDryRun) return false
+        if (isEnded(session, nowMillis)) return false
+        if (session.serverStatus == NodeRoomSessionState.NOT_HELD) return false
+        if (session.serverStatus == NodeRoomSessionState.LIVE_NOW) return true
+        return isOngoing(session, nowMillis)
+    }
+
+    /**
+     * Returns ALL currently live sessions (never just the first one),
+     * ordered logically by earliest effective end time, then start time, then title.
+     */
+    fun getLiveSessionsSorted(
+        sessions: List<ClassSession>,
+        nowMillis: Long
+    ): List<ClassSession> {
+        return sessions
+            .filter { isLiveNow(it, nowMillis) }
+            .sortedWith(
+                compareBy<ClassSession> { effectiveEndTimeMillis(it) }
+                    .thenBy { it.startTimeMillis }
+                    .thenBy { it.title }
+            )
+    }
+
+    /**
+     * Filters out truly ended/cancelled classes, placing ALL live sessions first
+     * (sorted by effective end time) followed by upcoming sessions (sorted by start time).
      */
     fun filterVisibleSessions(
         sessions: List<ClassSession>,
         nowMillis: Long
     ): List<ClassSession> {
-        return sessions
-            .filterNot { isEnded(it, nowMillis) }
+        val nonEnded = sessions.filterNot { isEnded(it, nowMillis) }
+        val live = getLiveSessionsSorted(nonEnded, nowMillis)
+        val liveIds = live.mapTo(HashSet()) { it.id }
+        val upcoming = nonEnded
+            .filterNot { it.id in liveIds }
             .sortedBy { it.startTimeMillis }
+        return live + upcoming
     }
 
     /**
-     * Picks an ongoing session that should be auto-joined immediately after install/sync.
-     * Returns null when global auto-join is disabled or no eligible ongoing session exists.
+     * Picks the highest-priority live session that should be auto-joined immediately
+     * (earliest effective end time first). Returns null when global auto-join is disabled
+     * or no eligible live session with a valid join link exists.
      */
     fun findOngoingAutoJoinCandidate(
         sessions: List<ClassSession>,
@@ -80,15 +148,63 @@ object OngoingSessionPolicy {
         alreadyAutoJoinedIds: Set<String> = emptySet()
     ): ClassSession? {
         if (!globalAutoJoinEnabled) return null
-        return sessions
-            .filter { session ->
-                isOngoing(session, nowMillis) &&
-                    session.autoJoinEnabled &&
+        return getLiveSessionsSorted(sessions, nowMillis)
+            .firstOrNull { session ->
+                session.autoJoinEnabled &&
+                    hasValidLiveJoinLink(session) &&
                     session.status != SessionStatus.ACTIVE_LISTENING &&
                     session.status != SessionStatus.JOINING &&
                     session.id !in alreadyAutoJoinedIds
             }
-            .minByOrNull { effectiveEndTimeMillis(it) }
+    }
+
+    sealed class LiveJoinCheckResult {
+        data class ReadyToJoin(
+            val session: ClassSession,
+            val isLateJoin: Boolean
+        ) : LiveJoinCheckResult()
+
+        data class NeedsQuickRefresh(
+            val reasonFa: String,
+            val isEnded: Boolean = false
+        ) : LiveJoinCheckResult()
+    }
+
+    /**
+     * Validates a manual or automatic immediate join attempt using the Stage 4 server clock.
+     * Prevents crashing or opening invalid/ended links and triggers a clean quick refresh message.
+     */
+    fun validateLiveJoinAttempt(
+        session: ClassSession,
+        serverClock: ServerClock,
+        nowMillis: Long = serverClock.adjustedNowMillis(),
+        allowTestRoom: Boolean = false
+    ): LiveJoinCheckResult {
+        if (allowTestRoom) {
+            return LiveJoinCheckResult.ReadyToJoin(session = session, isLateJoin = false)
+        }
+        if (isEnded(session, nowMillis)) {
+            return LiveJoinCheckResult.NeedsQuickRefresh(
+                reasonFa = "این جلسه پایان یافته است؛ در حال تازه‌سازی سریع برنامه...",
+                isEnded = true
+            )
+        }
+        if (session.serverStatus == NodeRoomSessionState.NOT_HELD) {
+            return LiveJoinCheckResult.NeedsQuickRefresh(
+                reasonFa = "این جلسه طبق وضعیت سرور برگزار نشده است؛ در حال تازه‌سازی سریع برنامه...",
+                isEnded = false
+            )
+        }
+        if (!hasValidLiveJoinLink(session)) {
+            return LiveJoinCheckResult.NeedsQuickRefresh(
+                reasonFa = "لینک معتبر ورود زنده برای این کلاس در دسترس نیست؛ در حال تازه‌سازی سریع برنامه...",
+                isEnded = false
+            )
+        }
+        return LiveJoinCheckResult.ReadyToJoin(
+            session = session,
+            isLateJoin = isLateJoin(session.startTimeMillis, nowMillis)
+        )
     }
 }
 
@@ -124,6 +240,7 @@ class LateJoinGreetingController {
     fun isApproved(): Boolean = approved
     fun isDecided(): Boolean = decided
     fun isPromptVisible(): Boolean = promptVisible
+    fun isDefaultDecline(): Boolean = isLateJoinSession
 
     fun evaluateOnConnected(
         isLateJoin: Boolean,

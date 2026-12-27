@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,6 +69,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -123,6 +126,13 @@ fun ScheduleScreen(
     val visibleSessions = remember(sessions, nowMillis) {
         OngoingSessionPolicy.filterVisibleSessions(sessions, nowMillis)
     }
+    val liveSessions = remember(visibleSessions, nowMillis) {
+        OngoingSessionPolicy.getLiveSessionsSorted(visibleSessions, nowMillis)
+    }
+    val upcomingSessions = remember(visibleSessions, liveSessions) {
+        val liveIds = liveSessions.mapTo(HashSet()) { it.id }
+        visibleSessions.filterNot { it.id in liveIds }
+    }
     val nextClass = remember(visibleSessions) {
         visibleSessions.firstOrNull()
     }
@@ -169,6 +179,54 @@ fun ScheduleScreen(
         if (!hasCredentials) {
             item { Spacer(modifier = Modifier.height(8.dp)) }
             return@LazyColumn
+        }
+
+        // Dedicated top live-classes section (ALL live classes, sorted by earliest end time)
+        if (liveSessions.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .testTag("live_sessions_section_header"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LiveGreenLamp(
+                        modifier = Modifier.testTag("live_section_green_lamp"),
+                        contentDescription = "کلاس زنده"
+                    )
+                    Text(
+                        text = "در حال برگزاری",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = SuccessGreen
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = SuccessContainer
+                    ) {
+                        Text(
+                            text = PersianTextUtils.toPersianDigits(liveSessions.size.toString()),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = SuccessGreen,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            items(liveSessions, key = { "live_${it.id}" }) { session ->
+                ClassSessionCard(
+                    session = session,
+                    nowMillis = nowMillis,
+                    alarmEntry = schedulerSnapshot.entries[session.id],
+                    autoJoinEnabled = settings.autoJoinEnabled,
+                    actionLabel = "ورود فوری",
+                    onJoinClick = { onJoinSessionClick(session) },
+                    onToggleAutoJoin = { enabled -> onToggleSessionAutoJoin(session, enabled) }
+                )
+            }
         }
 
         // After login: clear interactive mode switcher + official testroom button
@@ -341,7 +399,7 @@ fun ScheduleScreen(
                 }
             }
         } else {
-            items(visibleSessions, key = { it.id }) { session ->
+            items(upcomingSessions, key = { it.id }) { session ->
                 ClassSessionCard(
                     session = session,
                     nowMillis = nowMillis,
@@ -519,7 +577,7 @@ private fun HeroNextStepCard(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val delta = nextClass.startTimeMillis - nowMillis
-                                    val statusText = if (delta <= 0L) {
+                                    val statusText = if (OngoingSessionPolicy.isLiveNow(nextClass, nowMillis)) {
                                         "در حال برگزاری"
                                     } else {
                                         "تا شروع ${PersianTextUtils.formatDurationRemaining(delta)}"
@@ -570,7 +628,7 @@ private fun HeroNextStepCard(
                                 Text("ورود به LMS")
                             }
                         } else if (nextClass != null) {
-                            val isNextLive = OngoingSessionPolicy.isOngoing(nextClass, nowMillis)
+                            val isNextLive = OngoingSessionPolicy.isLiveNow(nextClass, nowMillis)
                             FilledTonalButton(
                                 onClick = onJoinNextClick,
                                 colors = ButtonDefaults.filledTonalButtonColors(
@@ -702,7 +760,7 @@ private fun SyncStatusBanner(
             bg = MaterialTheme.colorScheme.primaryContainer
             fg = MaterialTheme.colorScheme.onPrimaryContainer
             icon = Icons.Filled.Refresh
-            message = "در حال دریافت برنامه..."
+            message = state.messageFa
         }
         is SyncBannerState.Success -> {
             bg = SuccessContainer
@@ -792,18 +850,33 @@ fun ClassSessionCard(
     actionLabel: String = "ورود",
     onToggleAutoJoin: (Boolean) -> Unit = {}
 ) {
-    val isLiveNow = OngoingSessionPolicy.isOngoing(session, nowMillis)
+    val isLiveNow = OngoingSessionPolicy.isLiveNow(session, nowMillis)
     val isPast = OngoingSessionPolicy.isEnded(session, nowMillis)
     val resolvedActionLabel = if (isLiveNow) "ورود فوری" else actionLabel
+    val effectiveEnd = OngoingSessionPolicy.effectiveEndTimeMillis(session)
     val timeRangeText = if (session.endTimeMillis > 0L) {
         "${PersianTextUtils.formatTehranTime(session.startTimeMillis)} تا ${PersianTextUtils.formatTehranTime(session.endTimeMillis)}"
     } else {
         "ساعت ${PersianTextUtils.formatTehranTime(session.startTimeMillis)} • پایان نامشخص"
     }
+    val liveEndText = if (session.endTimeMillis > 0L) {
+        "پایان: ${PersianTextUtils.formatTehranTime(session.endTimeMillis)}"
+    } else if (effectiveEnd > 0L) {
+        "پایان تقریبی: ${PersianTextUtils.formatTehranTime(effectiveEnd)}"
+    } else {
+        "پایان نامشخص"
+    }
 
     Card(
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isLiveNow) {
+                SuccessContainer.copy(alpha = 0.28f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        border = if (isLiveNow) BorderStroke(1.5.dp, SuccessGreen.copy(alpha = 0.55f)) else null,
         elevation = CardDefaults.cardElevation(defaultElevation = if (isLiveNow) 3.dp else 1.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -821,28 +894,62 @@ fun ClassSessionCard(
                 verticalAlignment = Alignment.Top
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(
-                        text = session.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isLiveNow) {
+                            LiveGreenLamp(
+                                modifier = Modifier.testTag("live_lamp_${session.id}"),
+                                contentDescription = "لامپ سبز در حال برگزاری"
+                            )
+                        }
+                        Text(
+                            text = session.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     Text(
                         text = "${session.sourceDateLabel.ifBlank { PersianTextUtils.formatTehranJalaliDate(session.startTimeMillis) }} • $timeRangeText",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (isLiveNow) {
+                        Text(
+                            text = liveEndText,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SuccessGreen,
+                            modifier = Modifier.testTag("live_end_time_${session.id}")
+                        )
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
-                StatusBadge(
-                    label = when {
-                        isLiveNow -> "در حال برگزاری"
-                        isPast -> "پایان یافته"
-                        else -> session.status.labelFa
-                    },
-                    isHighlighted = isLiveNow || session.status == SessionStatus.ACTIVE_LISTENING,
-                    isAmber = false
-                )
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    StatusBadge(
+                        label = when {
+                            isLiveNow -> "در حال برگزاری"
+                            isPast -> "پایان یافته"
+                            else -> session.status.labelFa
+                        },
+                        isHighlighted = isLiveNow || session.status == SessionStatus.ACTIVE_LISTENING,
+                        isAmber = false,
+                        showLiveLamp = isLiveNow
+                    )
+                    if (isLiveNow && session.status != SessionStatus.SCHEDULED) {
+                        Text(
+                            text = "محلی: ${session.status.labelFa}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("local_status_${session.id}")
+                        )
+                    }
+                }
             }
 
             Row(
@@ -918,13 +1025,32 @@ fun ClassSessionCard(
                 }
 
                 Spacer(Modifier.width(8.dp))
-                FilledTonalButton(
-                    onClick = onJoinClick,
-                    modifier = Modifier.testTag("join_session_button_${session.id}")
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(resolvedActionLabel)
+                if (isLiveNow) {
+                    Button(
+                        onClick = onJoinClick,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SuccessGreen,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("join_session_button_${session.id}")
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(resolvedActionLabel)
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onJoinClick,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("join_session_button_${session.id}")
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(resolvedActionLabel)
+                    }
                 }
             }
 
@@ -964,10 +1090,33 @@ fun ClassSessionCard(
 private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
+private fun LiveGreenLamp(
+    modifier: Modifier = Modifier,
+    contentDescription: String = "لامپ سبز کلاس زنده"
+) {
+    Box(
+        modifier = modifier
+            .size(14.dp)
+            .clip(CircleShape)
+            .background(SuccessGreen.copy(alpha = 0.22f))
+            .semantics { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(SuccessGreen)
+        )
+    }
+}
+
+@Composable
 private fun StatusBadge(
     label: String,
     isHighlighted: Boolean,
-    isAmber: Boolean
+    isAmber: Boolean,
+    showLiveLamp: Boolean = false
 ) {
     val bg = when {
         isAmber -> MaterialTheme.colorScheme.secondaryContainer
@@ -983,13 +1132,26 @@ private fun StatusBadge(
         shape = RoundedCornerShape(99.dp),
         color = bg
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = fg,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            if (showLiveLamp) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(SuccessGreen)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = fg
+            )
+        }
     }
 }
 

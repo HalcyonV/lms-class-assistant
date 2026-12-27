@@ -374,10 +374,11 @@ private fun destroyLoginWebViewSafely(wv: WebView?) {
     }
 }
 
-private fun isSessionEntryUrl(url: String): Boolean {
+internal fun isSessionEntryUrl(url: String): Boolean {
     val lower = url.lowercase()
     return LmsUrlPolicy.isAllowedSessionUrl(url) && (
         lower.contains("/jaam/joinfuture/") ||
+            lower.contains("/jaam/joinfast/") ||
             lower.contains("/jaam/testroom") ||
             lower.contains("html5client") ||
             Regex("https://vc\\d*\\.ui\\.ac\\.ir/").containsMatchIn(lower)

@@ -139,6 +139,8 @@ class ClassEndDetectorTest {
         assertTrue(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/"))
         assertTrue(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/pages/calendar/"))
         assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/jaam/joinfuture/0123456789abcdef0123456789abcdef"))
+        assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/jaam/joinfast/0123456789abcdef0123456789abcdef/12345"))
+        assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/jaam/joinfast/0123456789ABCDEF0123456789ABCDEF/999"))
         assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/jaam/testroom"))
         assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://lms3.ui.ac.ir/bigbluebutton/api/join"))
         assertFalse(ClassEndDetector.isReturnedToLmsUrl("https://vc154.ui.ac.ir/html5client/?sessionToken=abc"))
@@ -147,7 +149,7 @@ class ClassEndDetectorTest {
         val detector = ClassEndDetector(stabilityWindowMillis = 6_000L)
         detector.evaluate(enteredRoomInspection(), bbbUrl, isNetworkOffline = false, nowMillis = 0L)
 
-        // Still inside joinfuture URL -> must NOT trigger pending
+        // Still inside joinfuture or joinfast URL -> must NOT trigger pending
         assertEquals(
             ClassEndState.Active,
             detector.evaluate(
@@ -155,6 +157,15 @@ class ClassEndDetectorTest {
                 "https://lms3.ui.ac.ir/jaam/joinfuture/0123456789abcdef0123456789abcdef",
                 isNetworkOffline = false,
                 nowMillis = 1_000L
+            )
+        )
+        assertEquals(
+            ClassEndState.Active,
+            detector.evaluate(
+                endedPageInspection(false),
+                "https://lms3.ui.ac.ir/jaam/joinfast/0123456789ABCDEF0123456789ABCDEF/45678",
+                isNetworkOffline = false,
+                nowMillis = 1_500L
             )
         )
 

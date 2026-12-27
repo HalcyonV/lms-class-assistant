@@ -6,9 +6,16 @@ import com.example.domain.CalendarParseResult
 import com.example.domain.CalendarParserConfig
 import com.example.domain.ClassSession
 import com.example.domain.LmsCalendarParser
+import com.example.domain.LmsNodeRoomsParser
+import com.example.domain.LmsScheduleMerger
 import com.example.domain.LmsUrlPolicy
 import com.example.domain.PersianTextUtils
+import com.example.domain.ServerClock
+import com.example.domain.TwoSourceMergeResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -76,7 +83,9 @@ sealed class WebViewSessionPrepResult {
  * Also supports syncing fresh session cookies into Android WebView's CookieManager
  * so /jaam/joinfuture/<hex> redirects work immediately inside SessionActivity.
  */
-private class OfficialLmsCookieJar : CookieJar {
+internal class OfficialLmsCookieJar(
+    private val serverClock: ServerClock = ServerClock()
+) : CookieJar {
     private val store = LinkedHashMap<String, MutableList<Cookie>>()
     private val lock = Any()
 
@@ -94,7 +103,7 @@ private class OfficialLmsCookieJar : CookieJar {
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         if (!url.isHttps || url.host.lowercase() != LmsUrlPolicy.OFFICIAL_LMS_HOST) return emptyList()
         synchronized(lock) {
-            val now = System.currentTimeMillis()
+            val now = serverClock.adjustedNowMillis()
             val list = store[url.host] ?: return emptyList()
             list.removeAll { it.expiresAt < now }
             return list.toList()
@@ -102,7 +111,7 @@ private class OfficialLmsCookieJar : CookieJar {
     }
 
     fun getAllOfficialCookies(): List<Cookie> = synchronized(lock) {
-        val now = System.currentTimeMillis()
+        val now = serverClock.adjustedNowMillis()
         val list = store[LmsUrlPolicy.OFFICIAL_LMS_HOST] ?: return emptyList()
         list.removeAll { it.expiresAt < now }
         list.toList()
@@ -120,9 +129,13 @@ private class OfficialLmsCookieJar : CookieJar {
  * 2) Cookies are session-only, so every sync checks authentication and re-logs in automatically when needed.
  * 3) Fresh cookies are mirrored into WebView CookieManager so /jaam/joinfuture/<hex> links redirect into BigBlueButton.
  */
-class LmsSessionClient {
+class LmsSessionClient(
+    val sessionMutex: Mutex = Mutex(),
+    val serverClock: ServerClock = ServerClock(),
+    var onServerClockUpdated: ((Long) -> Unit)? = null
+) {
 
-    private val cookieJar = OfficialLmsCookieJar()
+    private val cookieJar = OfficialLmsCookieJar(serverClock)
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
@@ -141,7 +154,14 @@ class LmsSessionClient {
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "fa-IR,fa;q=0.9,en;q=0.5")
                 .build()
-            chain.proceed(updated)
+            val response = chain.proceed(updated)
+            if (req.url.host.equals(LmsUrlPolicy.OFFICIAL_LMS_HOST, ignoreCase = true)) {
+                val dateHeader = response.header("Date")
+                if (serverClock.updateFromDateHeader(dateHeader)) {
+                    onServerClockUpdated?.invoke(serverClock.currentOffsetMillis())
+                }
+            }
+            response
         }
         .build()
 
@@ -156,7 +176,23 @@ class LmsSessionClient {
     }
 
     /**
+     * Clears session cookies under the shared [sessionMutex] so cookies are never wiped
+     * mid-sync or mid-session-entry.
+     */
+    suspend fun clearSessionCookiesSafely() = sessionMutex.withLock {
+        clearSessionCookies()
+    }
+
+    /**
+     * Runs an arbitrary session/cookie-sensitive operation under the shared [sessionMutex].
+     */
+    internal suspend fun <T> withSessionLock(block: suspend () -> T): T = sessionMutex.withLock {
+        block()
+    }
+
+    /**
      * Fetches the calendar page safely:
+     * - Serialized via [sessionMutex] with session entry and cookie clearing.
      * - Tries existing WebView cookies first if requested.
      * - If logged out / empty calendar shell, ALWAYS performs login via dashboard https://lms3.ui.ac.ir/
      *   and re-fetches /pages/calendar/ with the fresh session.
@@ -167,7 +203,8 @@ class LmsSessionClient {
         parserConfig: CalendarParserConfig,
         extraBbbHost: String,
         useWebViewCookiesFirst: Boolean = true
-    ): LmsSyncResult = withContext(Dispatchers.IO) {
+    ): LmsSyncResult = sessionMutex.withLock {
+        withContext(Dispatchers.IO) {
         val firstAttempt = fetchAndParseCalendarOnce(
             username = username,
             password = password,
@@ -212,6 +249,7 @@ class LmsSessionClient {
                 diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
             )
             is LmsSyncResult.Success -> retryAttempt
+        }
         }
     }
 
@@ -349,6 +387,8 @@ class LmsSessionClient {
             )
         }
     }
+} catch (e: CancellationException) {
+    throw e
 } catch (e: UnknownHostException) {
     LmsSyncResult.NetworkError(
         stepFa = currentStep,
@@ -377,16 +417,131 @@ class LmsSessionClient {
     }
 
     /**
+     * Fetches and merges BOTH official LMS sources (Today/Calendar + noderooms) safely
+     * under [sessionMutex]. Partial failure in either page returns [TwoSourceMergeResult.PartialFailure]
+     * so cached sessions are never wiped.
+     */
+    suspend fun fetchAndParseMergedSchedule(
+        username: String?,
+        password: String?,
+        parserConfig: CalendarParserConfig,
+        extraBbbHost: String,
+        useWebViewCookiesFirst: Boolean = true
+    ): TwoSourceMergeResult = fetchAndParseMergedScheduleWith(
+        parserConfig = parserConfig,
+        extraBbbHost = extraBbbHost,
+        fetchPages = {
+            val webViewCookieHeader = if (useWebViewCookiesFirst) readWebViewCookies() else null
+            val hasCreds = !username.isNullOrBlank() && !password.isNullOrEmpty()
+
+            if (webViewCookieHeader.isNullOrBlank() && hasCreds) {
+                cookieJar.clear()
+                when (val outcome = loginViaDashboard(username!!, password!!) {}) {
+                    is LoginOutcome.Success -> syncCookiesToWebView()
+                    is LoginOutcome.NeedsInteractive -> throw IOException(outcome.reasonFa)
+                    is LoginOutcome.Failure -> throw IOException(outcome.reasonFa)
+                }
+            }
+
+            val calResp = httpGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, webViewCookieHeader)
+            val nrResp = httpGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, webViewCookieHeader)
+            if ((calResp.code !in 200..399 || nrResp.code !in 200..399) && hasCreds) {
+                cookieJar.clear()
+                when (val outcome = loginViaDashboard(username!!, password!!) {}) {
+                    is LoginOutcome.Success -> {
+                        syncCookiesToWebView()
+                        val retryCal = httpGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, extraCookieHeader = null)
+                        val retryNr = httpGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, extraCookieHeader = null)
+                        Pair(
+                            if (retryCal.code in 200..399) Result.success(retryCal.body)
+                            else Result.failure(IOException("HTTP ${retryCal.code}")),
+                            if (retryNr.code in 200..399) Result.success(retryNr.body)
+                            else Result.failure(IOException("HTTP ${retryNr.code}"))
+                        )
+                    }
+                    is LoginOutcome.NeedsInteractive -> Pair(
+                        Result.failure(IOException(outcome.reasonFa)),
+                        Result.failure(IOException(outcome.reasonFa))
+                    )
+                    is LoginOutcome.Failure -> Pair(
+                        Result.failure(IOException(outcome.reasonFa)),
+                        Result.failure(IOException(outcome.reasonFa))
+                    )
+                }
+            } else {
+                Pair(
+                    if (calResp.code in 200..399) Result.success(calResp.body)
+                    else Result.failure(IOException("HTTP ${calResp.code}")),
+                    if (nrResp.code in 200..399) Result.success(nrResp.body)
+                    else Result.failure(IOException("HTTP ${nrResp.code}"))
+                )
+            }
+        }
+    )
+
+    /**
+     * Core two-source sync engine serialized via [sessionMutex].
+     * Always rethrows [CancellationException] and never produces partial success.
+     */
+    internal suspend fun fetchAndParseMergedScheduleWith(
+        parserConfig: CalendarParserConfig = CalendarParserConfig(),
+        extraBbbHost: String = "",
+        fetchPages: suspend () -> Pair<Result<String>, Result<String>>
+    ): TwoSourceMergeResult = sessionMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val (calendarHtmlResult, nodeRoomsHtmlResult) = try {
+                fetchPages()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "دریافت صفحات",
+                    reasonFa = "خطای شبکه هنگام دریافت همزمان تقویم و noderooms: ${e.message ?: e.javaClass.simpleName}"
+                )
+            }
+
+            val calendarHtml = calendarHtmlResult.getOrElse { err ->
+                if (err is CancellationException) throw err
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "تقویم/امروز",
+                    reasonFa = "دریافت صفحه تقویم/امروز ناموفق بود (${err.message ?: err.javaClass.simpleName})؛ کش قبلی حفظ شد."
+                )
+            }
+            val nodeRoomsHtml = nodeRoomsHtmlResult.getOrElse { err ->
+                if (err is CancellationException) throw err
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "noderooms",
+                    reasonFa = "دریافت صفحه noderooms ناموفق بود (${err.message ?: err.javaClass.simpleName})؛ کش قبلی حفظ شد."
+                )
+            }
+
+            val calendarParsed = LmsCalendarParser(
+                config = parserConfig,
+                extraAllowedHost = extraBbbHost
+            ).parse(calendarHtml)
+
+            val nodeRoomsParsed = LmsNodeRoomsParser(
+                extraAllowedHost = extraBbbHost
+            ).parse(nodeRoomsHtml)
+
+            LmsScheduleMerger.mergeResults(
+                calendarResult = calendarParsed,
+                nodeRoomsResult = nodeRoomsParsed
+            )
+        }
+    }
+
+    /**
      * Ensures WebView has a live authenticated LMS session cookie right before opening
      * a /jaam/joinfuture/<32hex> class link (since LMS cookies are session-only).
      */
     suspend fun ensureSessionForWebView(
         username: String?,
         password: String?
-    ): WebViewSessionPrepResult = withContext(Dispatchers.IO) {
+    ): WebViewSessionPrepResult = ensureSessionForWebViewWith {
         if (username.isNullOrBlank() || password.isNullOrEmpty()) {
             // Fall back to whatever cookie WebView already holds
-            return@withContext if (!readWebViewCookies().isNullOrBlank()) {
+            return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
                 WebViewSessionPrepResult.Ready(null)
             } else {
                 WebViewSessionPrepResult.Failed("اطلاعات ورود ذخیره نشده است؛ لطفاً از طریق تنظیمات وارد LMS شوید.")
@@ -398,11 +553,11 @@ class LmsSessionClient {
                 when (val outcome = loginViaDashboard(username, password) {}) {
                     is LoginOutcome.Success -> {
                         syncCookiesToWebView()
-                        return@withContext WebViewSessionPrepResult.Ready(outcome.userDisplayName)
+                        return@ensureSessionForWebViewWith WebViewSessionPrepResult.Ready(outcome.userDisplayName)
                     }
                     is LoginOutcome.NeedsInteractive -> {
                         if (attempt == 1) {
-                            return@withContext if (!readWebViewCookies().isNullOrBlank()) {
+                            return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
                                 WebViewSessionPrepResult.Ready(null)
                             } else {
                                 WebViewSessionPrepResult.Failed("مرحله لاگین: ${outcome.reasonFa}")
@@ -410,12 +565,14 @@ class LmsSessionClient {
                         }
                     }
                     is LoginOutcome.Failure -> {
-                        return@withContext WebViewSessionPrepResult.Failed("مرحله لاگین: ${outcome.reasonFa}")
+                        return@ensureSessionForWebViewWith WebViewSessionPrepResult.Failed("مرحله لاگین: ${outcome.reasonFa}")
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (attempt == 1) {
-                    return@withContext if (!readWebViewCookies().isNullOrBlank()) {
+                    return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
                         WebViewSessionPrepResult.Ready(null)
                     } else {
                         WebViewSessionPrepResult.Failed("مرحله لاگین (پس از ۱ تلاش مجدد): ${e.message ?: e.javaClass.simpleName}")
@@ -424,6 +581,23 @@ class LmsSessionClient {
             }
         }
         WebViewSessionPrepResult.Failed("مرحله لاگین: امکان برقراری نشست LMS فراهم نشد.")
+    }
+
+    /**
+     * Serializes WebView session preparation under the shared [sessionMutex] and rethrows [CancellationException].
+     */
+    internal suspend fun ensureSessionForWebViewWith(
+        action: suspend () -> WebViewSessionPrepResult
+    ): WebViewSessionPrepResult = sessionMutex.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                WebViewSessionPrepResult.Failed("مرحله لاگین: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
     }
 
     /**

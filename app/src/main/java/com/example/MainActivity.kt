@@ -69,6 +69,7 @@ import com.example.domain.OperationMode
 import com.example.domain.ReadinessItemId
 import com.example.domain.ReadinessStatus
 import com.example.service.ClassAssistantService
+import com.example.ui.AppUpdateBanner
 import com.example.ui.LmsLoginDialog
 import com.example.ui.LogsScreen
 import com.example.ui.MainViewModel
@@ -183,6 +184,7 @@ private fun LmsAssistantRoot(
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val showLoginDialog by viewModel.showLoginDialog.collectAsStateWithLifecycle()
     val showWebViewLogin by viewModel.showWebViewLogin.collectAsStateWithLifecycle()
+    val updateBannerState by viewModel.updateBannerState.collectAsStateWithLifecycle()
     val activeServiceState by ClassAssistantService.activeState.collectAsStateWithLifecycle()
 
     if (showLoginDialog) {
@@ -286,6 +288,16 @@ private fun LmsAssistantRoot(
                             .fillMaxSize()
                             .widthIn(max = 720.dp)
                     ) {
+                        AppUpdateBanner(
+                            state = updateBannerState,
+                            onDownloadClick = { url ->
+                                runCatching {
+                                    context.startActivity(viewModel.createDownloadIntent(url))
+                                }
+                            },
+                            onDismissClick = viewModel::dismissUpdateBanner
+                        )
+
                         if (activeServiceState.isRunning) {
                             Surface(
                                 color = MaterialTheme.colorScheme.primaryContainer,

@@ -4,6 +4,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.security.MessageDigest
+import java.util.Locale
 
 sealed class CalendarParseResult {
     data class Success(
@@ -35,12 +36,16 @@ sealed class CalendarParseResult {
  * Strict University of Isfahan LMS calendar parser.
  *
  * A link is accepted as a real class session ONLY when ALL THREE conditions hold simultaneously:
- *   1. `href` strictly matches `/jaam/joinfuture/<32 hex chars>` (resolved verbatim on lms3.ui.ac.ir).
+ *   1. `href` strictly matches `/jaam/joinfuture/<32 hex chars>` or `/jaam/joinfast/<32 hex chars>(/<digits>)?`
+ *      (resolved verbatim on lms3.ui.ac.ir).
  *   2. Anchor text strictly matches `<course> <group>-جلسه <N> » شروع از ساعت <HH:MM> در کلاس <room>` (optional opening `«`).
  *   3. A valid Persian Jalali day header (e.g. `یک‌شنبه - 6 دی ماه 1405`) precedes it.
  *
  * Handles only proven Unicode/typography normalizations (Arabic ي/ك, ZWNJ, invisible bidi marks,
- * Persian/Arabic-Indic digits, extra spaces, relative `jaam/joinfuture/` paths without leading slash).
+ * Persian/Arabic-Indic digits, extra spaces, relative `jaam/joinfuture/` and `jaam/joinfast/` paths without leading slash).
+ *
+ * Stable session ID and deduplication are keyed strictly on the lowercased 32-char hex token
+ * while keeping the matched `href` verbatim and preferring the latest `joinfast` URL.
  *
  * NO fallback strategies, NO fabricated dates/times, NO guessed `+90 minute` end times,
  * and NO silent «کلاسی نیست» when non-empty calendar days failed to parse.
@@ -52,16 +57,7 @@ class LmsCalendarParser(
     @Suppress("UNUSED_PARAMETER")
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
 ) {
-    // Condition 1: Strict real UI LMS joinfuture path with exactly 32 hex chars
-    private val joinFutureRegex = Regex(
-        "^https://lms3\\.ui\\.ac\\.ir/jaam/joinfuture/[0-9a-fA-F]{32}(?:$|[/?#])",
-        RegexOption.IGNORE_CASE
-    )
-    private val rawJoinFutureRegex = Regex(
-        "(?:^|/)jaam/joinfuture/[0-9a-fA-F]{32}(?:$|[/?#])",
-        RegexOption.IGNORE_CASE
-    )
-    private val anyJoinFutureHintRegex = Regex("joinfuture", RegexOption.IGNORE_CASE)
+    private val anySessionJoinHintRegex = ANY_SESSION_JOIN_HINT_REGEX
 
     // Condition 2: Exact live UI LMS session anchor text format (after normalizeForSessionMatch)
     // Real LMS omits opening « and sends: `<course> <group>-جلسه <N> » شروع از ساعت <HH:MM> در کلاس <room>`
@@ -171,7 +167,7 @@ class LmsCalendarParser(
             ""
         }
         return "عنوان: «$titleSafe» | لینک‌ها: ${diag.totalLinksCount} | wp_init: $wpInitCount | " +
-            "joinfuture: ${diag.joinFutureHrefCount} | متن هم‌قالب: ${diag.sessionTextPatternCount} | " +
+            "joinfuture/joinfast: ${diag.joinFutureHrefCount} | متن هم‌قالب: ${diag.sessionTextPatternCount} | " +
             "ردشده(href/متن/روز): ${diag.rejectedInvalidHrefCount}/${diag.rejectedInvalidTextCount}/${diag.rejectedNoDayHeaderCount} | " +
             "سربرگ روز: ${diag.dayHeadersCount} | روز خالی: ${diag.emptyDaysCount} | کاربر: ${detectedUser ?: "نامشخص"}$samplePart"
     }
@@ -183,7 +179,7 @@ class LmsCalendarParser(
 
     private fun parseStrictUiLmsCalendar(doc: Document): UiParseOutcome {
         val body = doc.body() ?: return UiParseOutcome(emptyList(), CalendarParseDiagnostics())
-        val sessionsByUrl = LinkedHashMap<String, ClassSession>()
+        val sessionsByHex = LinkedHashMap<String, ClassSession>()
         var currentDay: SimpleDateYmd? = null
         var currentDayLabel = ""
         var dayHeadersCount = 0
@@ -215,7 +211,7 @@ class LmsCalendarParser(
             if (el.closest("nav, header, footer") != null) continue
 
             val hasNestedSessionLink = el.select("a[href]").any {
-                anyJoinFutureHintRegex.containsMatchIn(it.attr("href"))
+                anySessionJoinHintRegex.containsMatchIn(it.attr("href"))
             }
 
             // Track valid Persian Jalali day headers in exact document order
@@ -264,42 +260,51 @@ class LmsCalendarParser(
             val linkText = cleanSpaces(el.text())
             val matchReadyText = normalizeForSessionMatch(linkText)
             val textMatch = exactSessionTextRegex.matchEntire(matchReadyText)
-            val looksLikeJoinFutureHref = anyJoinFutureHintRegex.containsMatchIn(href)
+            val looksLikeSessionJoinHref = anySessionJoinHintRegex.containsMatchIn(href)
 
-            if (looksLikeJoinFutureHref) {
+            if (looksLikeSessionJoinHref) {
                 joinFutureHrefCount++
             }
             if (textMatch != null) {
                 sessionTextPatternCount++
             }
 
-            // Ignore obvious menu/navigation links cleanly unless they carry a joinfuture href
-            if (!looksLikeJoinFutureHref && textMatch == null && isMenuNoiseText(linkText)) {
+            // Ignore obvious menu/navigation links cleanly unless they carry a joinfuture/joinfast href
+            if (!looksLikeSessionJoinHref && textMatch == null && isMenuNoiseText(linkText)) {
                 continue
             }
 
-            // --- Condition 1: href MUST strictly match /jaam/joinfuture/<32 hex chars> on lms3.ui.ac.ir ---
-            val candidateHref = if (href.startsWith("jaam/joinfuture/", ignoreCase = true)) {
+            // --- Condition 1: href MUST strictly match /jaam/joinfuture/<32hex> or /jaam/joinfast/<32hex>(/<digits>)? on lms3.ui.ac.ir ---
+            val candidateHref = if (
+                href.startsWith("jaam/joinfuture/", ignoreCase = true) ||
+                href.startsWith("jaam/joinfast/", ignoreCase = true)
+            ) {
                 "/$href"
             } else {
                 href
             }
-            val matchesRawJoinFuture = rawJoinFutureRegex.containsMatchIn(candidateHref)
-            val safeUrl = if (matchesRawJoinFuture) {
+            val matchesRawJoin = RAW_SESSION_JOIN_REGEX.containsMatchIn(candidateHref)
+            val safeUrl = if (matchesRawJoin) {
                 LmsUrlPolicy.resolveCalendarLink(candidateHref, extraAllowedHost)
             } else {
                 null
             }
-            val validHref = safeUrl != null && joinFutureRegex.containsMatchIn(safeUrl)
+            val normalizedHex = safeUrl?.let { extractNormalizedSessionHex(it) }
+            val validHref = safeUrl != null && normalizedHex != null
 
             if (!validHref) {
-                if (looksLikeJoinFutureHref || textMatch != null) {
+                if (looksLikeSessionJoinHref || textMatch != null) {
                     rejectedInvalidHrefCount++
                     recordRejectedSample(linkText.ifBlank { candidateHref })
                 }
                 continue
             }
-            if (sessionsByUrl.containsKey(safeUrl)) continue
+
+            val existing = sessionsByHex[normalizedHex]
+            val newIsJoinFast = isJoinFastUrl(safeUrl)
+            if (existing != null && !newIsJoinFast) {
+                continue
+            }
 
             // --- Condition 2: text MUST strictly match «<course>-جلسه N » شروع از ساعت HH:MM در کلاس ... ---
             if (textMatch == null || isMenuNoiseText(linkText)) {
@@ -355,8 +360,8 @@ class LmsCalendarParser(
                 0L
             }
 
-            sessionsByUrl[safeUrl] = ClassSession(
-                id = stableSessionId(safeUrl, startMillis),
+            sessionsByHex[normalizedHex] = ClassSession(
+                id = stableSessionIdFromHex(normalizedHex),
                 title = title,
                 startTimeMillis = startMillis,
                 endTimeMillis = endMillis,
@@ -367,8 +372,8 @@ class LmsCalendarParser(
         }
 
         // Fallback sample for honest diagnostics when non-empty days exist outside nav/header/footer
-        // and no joinfuture/pattern link was hit (e.g., LMS changed markup).
-        if (sessionsByUrl.isEmpty() && firstRejectedSample.isBlank() && dayHeadersCount > emptyDaysCount) {
+        // and no joinfuture/joinfast/pattern link was hit (e.g., LMS changed markup).
+        if (sessionsByHex.isEmpty() && firstRejectedSample.isBlank() && dayHeadersCount > emptyDaysCount) {
             val nonEmptyCandidate = body.select("a[href]").firstOrNull { a ->
                 a.closest("nav, header, footer") == null &&
                     a.attr("href").trim().isNotEmpty() &&
@@ -381,7 +386,7 @@ class LmsCalendarParser(
         }
 
         return UiParseOutcome(
-            sessions = sessionsByUrl.values.toList(),
+            sessions = sessionsByHex.values.toList(),
             diagnostics = CalendarParseDiagnostics(
                 dayHeadersCount = dayHeadersCount,
                 emptyDaysCount = emptyDaysCount,
@@ -464,6 +469,53 @@ class LmsCalendarParser(
     }
 
     companion object {
+        private const val JOIN_PATH_PATTERN =
+            "jaam/(?:(joinfuture)/([0-9a-fA-F]{32})|(joinfast)/([0-9a-fA-F]{32})(?:/\\d+)?)(?:/?\$|[?#])"
+
+        val SESSION_JOIN_URL_REGEX = Regex(
+            "^https://lms3\\.ui\\.ac\\.ir/$JOIN_PATH_PATTERN",
+            RegexOption.IGNORE_CASE
+        )
+
+        val RAW_SESSION_JOIN_REGEX = Regex(
+            "(?:^|/)$JOIN_PATH_PATTERN",
+            RegexOption.IGNORE_CASE
+        )
+
+        val ANY_SESSION_JOIN_HINT_REGEX = Regex(
+            "joinfuture|joinfast",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Extracts and lowercases the 32-char hex token from a strict lms3.ui.ac.ir
+         * `joinfuture` or `joinfast` URL, or returns null if invalid.
+         */
+        fun extractNormalizedSessionHex(url: String): String? {
+            val match = SESSION_JOIN_URL_REGEX.find(url) ?: return null
+            val hex = match.groupValues[2].ifEmpty { match.groupValues[4] }
+            return hex.takeIf { it.length == 32 }?.lowercase(Locale.US)
+        }
+
+        /**
+         * Returns true when [url] is a strict lms3.ui.ac.ir `joinfast` link.
+         */
+        fun isJoinFastUrl(url: String): Boolean {
+            val match = SESSION_JOIN_URL_REGEX.find(url) ?: return false
+            return match.groupValues[3].equals("joinfast", ignoreCase = true)
+        }
+
+        /**
+         * Builds a stable session ID strictly from the lowercased 32-char hex token
+         * so changes between joinfuture/joinfast, trailing numeric segment, or hex casing
+         * never alter the session ID.
+         */
+        fun stableSessionIdFromHex(normalizedHex: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalizedHex.lowercase(Locale.US).toByteArray(Charsets.UTF_8))
+            return "cls_" + digest.take(8).joinToString("") { "%02x".format(it) }
+        }
+
         private val USER_NAME_SELECTORS = listOf(
             ".user-name", ".username", ".usermenu .usertext", ".profile-name",
             "header .name", "a[href*='profile']"
@@ -486,10 +538,4 @@ class LmsCalendarParser(
     }
 
     private fun cleanSpaces(s: String): String = s.replace('\u00A0', ' ').replace(Regex("\\s+"), " ").trim()
-
-    private fun stableSessionId(joinUrl: String, startMillis: Long): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest("$joinUrl|$startMillis".toByteArray(Charsets.UTF_8))
-        return "cls_" + digest.take(8).joinToString("") { "%02x".format(it) }
-    }
 }

@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -34,6 +35,9 @@ class SettingsStore(private val context: Context) {
         val QUICK_COMMENTS = stringPreferencesKey("quick_comments")
         val CONFIRM_QUICK_COMMENT = booleanPreferencesKey("confirm_before_quick_comment")
         val LAST_SYNC = longPreferencesKey("last_sync_millis")
+        val SERVER_CLOCK_OFFSET = longPreferencesKey("server_clock_offset_millis")
+        val SERVER_CLOCK_SYNCED = booleanPreferencesKey("server_clock_synced")
+        val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
     }
 
     private val defaults = CalendarParserConfig()
@@ -122,5 +126,31 @@ class SettingsStore(private val context: Context) {
 
     suspend fun resetLastSync() {
         context.settingsDataStore.edit { it[Keys.LAST_SYNC] = 0L }
+    }
+
+    suspend fun saveServerClockOffsetMillis(offsetMillis: Long) {
+        context.settingsDataStore.edit {
+            it[Keys.SERVER_CLOCK_OFFSET] = offsetMillis
+            it[Keys.SERVER_CLOCK_SYNCED] = true
+        }
+    }
+
+    suspend fun loadServerClockOffset(): Pair<Long, Boolean> {
+        val prefs = context.settingsDataStore.data.first()
+        val synced = prefs[Keys.SERVER_CLOCK_SYNCED] ?: false
+        val offset = if (synced) (prefs[Keys.SERVER_CLOCK_OFFSET] ?: 0L) else 0L
+        return offset to synced
+    }
+
+    val dismissedUpdateVersionCodeFlow: Flow<Int> = context.settingsDataStore.data.map { prefs ->
+        prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
+    }
+
+    suspend fun getDismissedUpdateVersionCode(): Int = dismissedUpdateVersionCodeFlow.first()
+
+    suspend fun setDismissedUpdateVersionCode(versionCode: Int) {
+        context.settingsDataStore.edit {
+            it[Keys.DISMISSED_UPDATE_VERSION_CODE] = versionCode.coerceAtLeast(0)
+        }
     }
 }

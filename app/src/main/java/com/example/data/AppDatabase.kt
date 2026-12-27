@@ -15,8 +15,11 @@ import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.domain.ActivityLogEntry
 import com.example.domain.ClassSession
+import com.example.domain.LmsCalendarParser
 import com.example.domain.LogCategory
+import com.example.domain.NodeRoomSessionState
 import com.example.domain.SessionStatus
+import com.example.domain.TwoSourceMergeResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -32,7 +35,8 @@ data class ClassSessionEntity(
     val greetingSent: Boolean,
     val closingSent: Boolean,
     val isDryRun: Boolean,
-    val autoJoinEnabled: Boolean = true
+    val autoJoinEnabled: Boolean = true,
+    val serverStatus: String = NodeRoomSessionState.UNKNOWN.name
 ) {
     fun toDomain() = ClassSession(
         id = id,
@@ -45,7 +49,9 @@ data class ClassSessionEntity(
         greetingSent = greetingSent,
         closingSent = closingSent,
         isDryRun = isDryRun,
-        autoJoinEnabled = autoJoinEnabled
+        autoJoinEnabled = autoJoinEnabled,
+        serverStatus = runCatching { NodeRoomSessionState.valueOf(serverStatus) }
+            .getOrDefault(NodeRoomSessionState.UNKNOWN)
     )
 
     companion object {
@@ -60,7 +66,8 @@ data class ClassSessionEntity(
             greetingSent = s.greetingSent,
             closingSent = s.closingSent,
             isDryRun = s.isDryRun,
-            autoJoinEnabled = s.autoJoinEnabled
+            autoJoinEnabled = s.autoJoinEnabled,
+            serverStatus = s.serverStatus.name
         )
     }
 }
@@ -104,6 +111,9 @@ interface ClassSessionDao {
     @Query("UPDATE class_sessions SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: String, status: String)
 
+    @Query("UPDATE class_sessions SET serverStatus = :serverStatus WHERE id = :id")
+    suspend fun updateServerStatus(id: String, serverStatus: String)
+
     @Query("UPDATE class_sessions SET greetingSent = 1 WHERE id = :id")
     suspend fun markGreetingSent(id: String)
 
@@ -134,7 +144,7 @@ interface ActivityLogDao {
 
 @Database(
     entities = [ClassSessionEntity::class, ActivityLogEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -148,6 +158,12 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE class_sessions ADD COLUMN serverStatus TEXT NOT NULL DEFAULT 'UNKNOWN'")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -157,7 +173,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lms_assistant.db"
-                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { INSTANCE = it }
             }
         }
     }
@@ -177,26 +193,59 @@ class LocalRepository(private val db: AppDatabase) {
         db.classSessionDao().getById(id)?.toDomain()
 
     /**
-     * Merges freshly parsed sessions while preserving already-sent greeting/closing flags
-     * so re-syncing the calendar can never cause duplicate messages.
+     * Commits a two-source merge ONLY when [mergeResult] is [TwoSourceMergeResult.CompleteSuccess].
+     * Partial failures (error, empty, invalid in either source) leave the existing healthy cache untouched.
+     */
+    suspend fun saveMergedResultSafely(mergeResult: TwoSourceMergeResult): Boolean {
+        if (mergeResult !is TwoSourceMergeResult.CompleteSuccess) {
+            return false
+        }
+        if (mergeResult.sessions.isEmpty()) {
+            return false
+        }
+        saveSyncedSessions(mergeResult.sessions)
+        return true
+    }
+
+    /**
+     * Merges freshly parsed sessions while preserving already-sent greeting/closing flags,
+     * auto-join preference, and the user's local lifecycle [SessionStatus].
+     * Server status ([ClassSession.serverStatus]) is stored separately and never overwrites local status.
      */
     suspend fun saveSyncedSessions(fresh: List<ClassSession>) {
-        val existingMap = db.classSessionDao().getLiveSessions().associateBy { it.id }
-        val merged = fresh.map { session ->
-            val existing = existingMap[session.id]
+        val existingList = db.classSessionDao().getLiveSessions()
+        val existingMap = existingList.associateBy { it.id }
+        val existingByHex = LinkedHashMap<String, ClassSessionEntity>()
+        for (item in existingList) {
+            val hex = LmsCalendarParser.extractNormalizedSessionHex(item.joinUrl) ?: continue
+            val prev = existingByHex[hex]
+            if (prev == null || (LmsCalendarParser.isJoinFastUrl(item.joinUrl) && !LmsCalendarParser.isJoinFastUrl(prev.joinUrl))) {
+                existingByHex[hex] = item
+            }
+        }
+
+        // Deduplicate incoming sessions by normalized hex (preferring latest joinfast verbatim href)
+        val normalizedFresh = LinkedHashMap<String, ClassSession>()
+        for (session in fresh) {
+            val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
+            val key = hex ?: session.id
+            val prev = normalizedFresh[key]
+            if (prev == null || LmsCalendarParser.isJoinFastUrl(session.joinUrl)) {
+                normalizedFresh[key] = session
+            }
+        }
+
+        val merged = normalizedFresh.values.map { session ->
+            val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
+            val existing = existingMap[session.id] ?: hex?.let { existingByHex[it] }
             val kept = if (existing != null) {
                 session.copy(
                     greetingSent = existing.greetingSent,
                     closingSent = existing.closingSent,
                     autoJoinEnabled = existing.autoJoinEnabled,
-                    status = if (existing.status == SessionStatus.ACTIVE_LISTENING.name ||
-                        existing.status == SessionStatus.COMPLETED.name
-                    ) {
-                        runCatching { SessionStatus.valueOf(existing.status) }
-                            .getOrDefault(session.status)
-                    } else {
-                        session.status
-                    }
+                    status = runCatching { SessionStatus.valueOf(existing.status) }
+                        .getOrDefault(session.status),
+                    serverStatus = session.serverStatus
                 )
             } else {
                 session
@@ -213,6 +262,10 @@ class LocalRepository(private val db: AppDatabase) {
 
     suspend fun updateSessionStatus(id: String, status: SessionStatus) {
         db.classSessionDao().updateStatus(id, status.name)
+    }
+
+    suspend fun updateServerStatus(id: String, serverStatus: NodeRoomSessionState) {
+        db.classSessionDao().updateServerStatus(id, serverStatus.name)
     }
 
     suspend fun markGreetingSent(id: String) {
@@ -249,13 +302,9 @@ class LocalRepository(private val db: AppDatabase) {
     }
 
     suspend fun purgeInvalidLiveSessions() {
-        val strictJoinFuture = Regex(
-            "^https://lms3\\.ui\\.ac\\.ir/jaam/joinfuture/[0-9a-fA-F]{32}(?:$|[/?#])",
-            RegexOption.IGNORE_CASE
-        )
         val existing = db.classSessionDao().getLiveSessions()
         val invalid = existing.filter { entity ->
-            !strictJoinFuture.containsMatchIn(entity.joinUrl) ||
+            LmsCalendarParser.extractNormalizedSessionHex(entity.joinUrl) == null ||
                 entity.joinUrl.contains("testroom", ignoreCase = true)
         }
         if (invalid.isNotEmpty()) {

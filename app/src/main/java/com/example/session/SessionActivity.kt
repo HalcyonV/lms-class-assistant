@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,6 +59,7 @@ import com.example.domain.LateGreetingDecision
 import com.example.domain.LateJoinGreetingController
 import com.example.domain.LmsUrlPolicy
 import com.example.domain.LogCategory
+import com.example.domain.OngoingSessionPolicy
 import com.example.domain.MessageDecision
 import com.example.domain.MessageKind
 import com.example.domain.MessageTriggerEngine
@@ -181,9 +183,8 @@ class SessionActivity : ComponentActivity() {
         startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
-        isLateJoin = !isWakeTestSession() && intent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false)
-
         val app = application as LmsAssistantApp
+        isLateJoin = resolveIsLateJoin(intent, startTimeMillis, app.container.lmsClient.serverClock)
         triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
 
         lifecycleScope.launch {
@@ -401,6 +402,10 @@ class SessionActivity : ComponentActivity() {
                                     }
                                 }
                                 val now = System.currentTimeMillis()
+                                val serverNow = app.container.lmsClient.serverClock.adjustedNowMillis()
+                                if (!isWakeTestSession() && startTimeMillis > 0L && app.container.lmsClient.serverClock.isSynced()) {
+                                    isLateJoin = OngoingSessionPolicy.isLateJoin(startTimeMillis, serverNow)
+                                }
                                 val greetingAlreadyDone =
                                     progressState.value.greetingStatus == SessionStepStatus.DONE ||
                                         triggerEngine?.isGreetingSent() == true
@@ -431,7 +436,7 @@ class SessionActivity : ComponentActivity() {
                                     }
                                 }
 
-                                val endDecision = triggerEngine?.onClockTick(now, greetingEnabled)
+                                val endDecision = triggerEngine?.onClockTick(serverNow, greetingEnabled)
                                 if (endDecision is MessageDecision.Send && !chatSendInFlight) {
                                     sendAutoMessageWithPanelOpen(endDecision)
                                 }
@@ -636,11 +641,11 @@ class SessionActivity : ComponentActivity() {
                                 )
                                 logEvent(LogCategory.MESSAGE, "ورود دیرهنگام: به انتخاب شما سلام ارسال نشد.")
                             },
-                            title = { Text("ورود دیرهنگام — ارسال سلام؟") },
+                            title = { Text("ورود دیرهنگام — سلام بدم؟") },
                             text = {
                                 Column {
                                     Text(
-                                        text = "این کلاس قبلاً شروع شده است. آیا پیام زیر در چت کلاس ارسال شود؟",
+                                        text = "بیشتر از ۱۰ دقیقه از شروع کلاس گذشته است. سلام خودکار ارسال نمی‌شود و پیش‌فرض «نه» است. آیا این پیام در چت کلاس ارسال شود؟",
                                         style = MaterialTheme.typography.bodyMedium
                                     )
                                     Surface(
@@ -660,27 +665,7 @@ class SessionActivity : ComponentActivity() {
                                 }
                             },
                             confirmButton = {
-                                TextButton(
-                                    onClick = {
-                                        val approved = lateJoinGreetingController.onApprove(
-                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
-                                        )
-                                        lateGreetingPromptVisibleState.value = false
-                                        if (approved) {
-                                            val decision = triggerEngine?.onSessionConnected(greetingEnabled)
-                                            if (decision is MessageDecision.Send) {
-                                                lastGreetingAttemptMillis = System.currentTimeMillis()
-                                                sendAutoMessageWithPanelOpen(decision)
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("late_greeting_confirm_send")
-                                ) {
-                                    Text("ارسال سلام")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(
+                                Button(
                                     onClick = {
                                         lateJoinGreetingController.onDecline()
                                         lateGreetingPromptVisibleState.value = false
@@ -692,7 +677,27 @@ class SessionActivity : ComponentActivity() {
                                     },
                                     modifier = Modifier.testTag("late_greeting_confirm_skip")
                                 ) {
-                                    Text("ارسال نشود")
+                                    Text("نه (ارسال نشود)")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        val approved = lateJoinGreetingController.onApprove(
+                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                        )
+                                        lateGreetingPromptVisibleState.value = false
+                                        if (approved) {
+                                            val decision = triggerEngine?.onSessionConnected(greetingEnabled)
+                                            if (decision is MessageDecision.Send) {
+                                                lastGreetingAttemptMillis = app.container.lmsClient.serverClock.adjustedNowMillis()
+                                                sendAutoMessageWithPanelOpen(decision)
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("late_greeting_confirm_send")
+                                ) {
+                                    Text("بله، ارسال سلام")
                                 }
                             },
                             modifier = Modifier.testTag("late_greeting_confirm_dialog")
@@ -747,7 +752,8 @@ class SessionActivity : ComponentActivity() {
         startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
-        isLateJoin = !isWakeTestSession() && intent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false)
+        val app = application as LmsAssistantApp
+        isLateJoin = resolveIsLateJoin(intent, startTimeMillis, app.container.lmsClient.serverClock)
         triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
         classEndDetector.reset()
         sessionClosedCleanly = false
@@ -755,10 +761,23 @@ class SessionActivity : ComponentActivity() {
         pendingAutoMessages.clear()
         lateJoinGreetingController.reset(isLateJoin)
         lateGreetingPromptVisibleState.value = false
-        val app = application as LmsAssistantApp
         lifecycleScope.launch {
             prepareAndLoadSession(app)
         }
+    }
+
+    private fun resolveIsLateJoin(
+        sourceIntent: Intent,
+        classStartMillis: Long,
+        serverClock: com.example.domain.ServerClock
+    ): Boolean {
+        if (isWakeTestSession()) return false
+        val serverNow = serverClock.adjustedNowMillis()
+        if (classStartMillis > 0L && serverClock.isSynced()) {
+            return OngoingSessionPolicy.isLateJoin(classStartMillis, serverNow)
+        }
+        return sourceIntent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false) ||
+            OngoingSessionPolicy.isLateJoin(classStartMillis, serverNow)
     }
 
     override fun onDestroy() {

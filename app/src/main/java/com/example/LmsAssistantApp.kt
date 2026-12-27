@@ -13,10 +13,12 @@ import com.example.domain.DiagnosticSnapshot
 import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
+import com.example.network.AppUpdateChecker
 import com.example.network.LmsSessionClient
 import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
 import com.example.service.ClassAssistantService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,13 +26,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 class AppContainer(private val context: Context) {
     val database: AppDatabase by lazy { AppDatabase.getInstance(context) }
     val repository: LocalRepository by lazy { LocalRepository(database) }
     val credentialVault: KeystoreCredentialVault by lazy { KeystoreCredentialVault(context) }
     val settingsStore: SettingsStore by lazy { SettingsStore(context) }
-    val lmsClient: LmsSessionClient by lazy { LmsSessionClient() }
+    private val containerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val lmsClient: LmsSessionClient by lazy {
+        LmsSessionClient(
+            onServerClockUpdated = { offsetMillis ->
+                containerScope.launch {
+                    runCatching { settingsStore.saveServerClockOffsetMillis(offsetMillis) }
+                }
+            }
+        )
+    }
+    val updateChecker: AppUpdateChecker by lazy { AppUpdateChecker() }
 
     private val diagPrefs by lazy { context.getSharedPreferences("lms_diagnostics", Context.MODE_PRIVATE) }
     private val _latestDiagnostic = MutableStateFlow(diagPrefs.getString("last_report", null))
@@ -85,22 +98,32 @@ class AppContainer(private val context: Context) {
     suspend fun maybeAutoJoinOngoingSession(
         sessions: List<ClassSession>,
         autoJoinEnabled: Boolean,
-        nowMillis: Long = System.currentTimeMillis()
-    ): ClassSession? {
-        if (!autoJoinEnabled) return null
-        if (ClassAssistantService.activeState.value.isRunning) return null
+        nowMillis: Long = lmsClient.serverClock.adjustedNowMillis()
+    ): ClassSession? = lmsClient.sessionMutex.withLock {
+        if (!autoJoinEnabled) return@withLock null
+        if (ClassAssistantService.activeState.value.isRunning) return@withLock null
         val alreadyJoined = synchronized(autoJoinedOngoingLock) { autoJoinedOngoingIds.toSet() }
         val candidate = OngoingSessionPolicy.findOngoingAutoJoinCandidate(
             sessions = sessions,
             globalAutoJoinEnabled = true,
             nowMillis = nowMillis,
             alreadyAutoJoinedIds = alreadyJoined
-        ) ?: return null
+        ) ?: return@withLock null
+
+        val check = OngoingSessionPolicy.validateLiveJoinAttempt(
+            session = candidate,
+            serverClock = lmsClient.serverClock,
+            nowMillis = nowMillis,
+            allowTestRoom = false
+        )
+        if (check !is OngoingSessionPolicy.LiveJoinCheckResult.ReadyToJoin) {
+            return@withLock null
+        }
 
         synchronized(autoJoinedOngoingLock) {
             autoJoinedOngoingIds.add(candidate.id)
         }
-        val isLate = OngoingSessionPolicy.isLateJoin(candidate.startTimeMillis, nowMillis)
+        val isLate = check.isLateJoin
         val serviceIntent = Intent(context, ClassAssistantService::class.java).apply {
             action = ClassAssistantService.ACTION_START_SESSION
             putExtra(ClassScheduler.EXTRA_CLASS_ID, candidate.id)
@@ -122,6 +145,8 @@ class AppContainer(private val context: Context) {
                 },
                 classTitle = candidate.title
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             repository.log(
                 LogCategory.ERROR,
@@ -140,7 +165,7 @@ class AppContainer(private val context: Context) {
                 isLateJoin = isLate
             )
         }
-        return candidate
+        candidate
     }
 
     suspend fun syncScheduleSilently(): Boolean {
@@ -244,9 +269,19 @@ class LmsAssistantApp : Application() {
         container = AppContainer(this)
         ClassAssistantService.ensureNotificationChannel(this)
         appScope.launch {
-            container.repository.purgeInvalidLiveSessions()
-            val settings = container.settingsStore.getCurrent()
-            ClassScheduler.refreshSnapshot(this@LmsAssistantApp, settings.autoJoinEnabled)
+            try {
+                val (savedOffset, synced) = container.settingsStore.loadServerClockOffset()
+                if (synced) {
+                    container.lmsClient.serverClock.restoreOffset(savedOffset, markSynced = true)
+                }
+                container.repository.purgeInvalidLiveSessions()
+                val settings = container.settingsStore.getCurrent()
+                ClassScheduler.refreshSnapshot(this@LmsAssistantApp, settings.autoJoinEnabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Safe ignore if process/context tears down during startup refresh
+            }
         }
     }
 
