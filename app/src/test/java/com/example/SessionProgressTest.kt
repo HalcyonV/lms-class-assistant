@@ -100,11 +100,13 @@ class SessionProgressTest {
             assertFalse(script.contains("navigator.mediaDevices.getUserMedia ="))
         }
 
-        // 4. Send and verify chat scripts quote greeting safely and detect panel_closed / verified
+        // 4. Send and verify chat scripts quote greeting safely and detect disabled/hidden/verified states (no generic panel_closed)
         val exactGreeting = MessageTriggerEngine.GREETING_MESSAGE
         assertEquals("سلام استاد وقتتون بخیر", exactGreeting)
         val sendJs = BbbAutomationScripts.buildSendChatMessageJs(exactGreeting)
-        assertTrue(sendJs.contains("panel_closed"))
+        assertTrue(sendJs.contains("chat_input_disabled"))
+        assertTrue(sendJs.contains("chat_input_hidden"))
+        assertFalse(sendJs.contains("panel_closed"))
         assertTrue(sendJs.contains("clicked_send"))
         assertTrue(sendJs.contains(exactGreeting))
 
@@ -208,16 +210,20 @@ class SessionProgressTest {
         assertTrue(inspectJs.contains("var inMeeting = !isWaitingForClass && !hasErrorText &&"))
         assertTrue(inspectJs.contains("isWaitingForClass: isWaitingForClass"))
 
-        // 3. Session Details dismissal script uses ONLY exact button[aria-label="بستن جزئیات جلسه"]
-        //    with no generic close fallbacks, and protects audio/chat/users dialogs
+        // 3. Session Details dismissal script scopes [data-test="closeModal"] strictly inside
+        //    [data-test="sessionDetailsModal"] with exact aria-label «بستن جزئیات جلسه»,
+        //    and excludes audioModal / protected dialogs with no generic close fallbacks.
         val dismissJs = BbbAutomationScripts.DISMISS_SESSION_DETAILS_MODAL_JS
+        assertTrue(dismissJs.contains("""[data-test="sessionDetailsModal"]"""))
+        assertTrue(dismissJs.contains("""button[data-test="closeModal"]"""))
         assertTrue(dismissJs.contains("""button[aria-label="بستن جزئیات جلسه"]"""))
+        assertTrue(dismissJs.contains("isInsideAudioModal("))
         assertTrue(dismissJs.contains("""closest('[role="dialog"]')"""))
         assertTrue(dismissJs.contains("clicked"))
         assertTrue(dismissJs.contains("audiomodal"))
         assertTrue(dismissJs.contains("message-input"))
         assertTrue(dismissJs.contains("userListContent"))
-        assertFalse(dismissJs.contains("closeModal"))
+        assertTrue(dismissJs.contains("normText(sBtn.getAttribute('aria-label') || '') !== targetLabel"))
         assertFalse(dismissJs.contains("modalDismissButton"))
         assertFalse(dismissJs.contains("aria-label*=\"بستن\""))
         assertFalse(dismissJs.contains("aria-label*=\"Close\""))

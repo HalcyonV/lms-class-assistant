@@ -431,6 +431,7 @@ class SessionActivity : ComponentActivity() {
                                 )
                                 continue
                             } else if (inspection.inMeeting) {
+                                val wasInMeeting = detectedBbbDom
                                 detectedBbbDom = true
                                 if (joinedSessionAtMillis == null) {
                                     joinedSessionAtMillis = serverNow
@@ -443,10 +444,12 @@ class SessionActivity : ComponentActivity() {
                                     slideFitOnEntryDone = true
                                     fitBbbSlideNow(wv = wv, delayMillis = 350L)
                                 }
-                                ClassAssistantService.updateStatus(
-                                    this@SessionActivity,
-                                    "وارد کلاس شدی • تنها شنونده"
-                                )
+                                if (!wasInMeeting) {
+                                    ClassAssistantService.updateStatus(
+                                        this@SessionActivity,
+                                        "وارد کلاس شدی • تنها شنونده"
+                                    )
+                                }
                             } else if (onBbbByUrl && (pageFinishedOnce || inspection.hasAppRoot || inspection.childCount > 0 || inspection.bodyTextLen > 0)) {
                                 // Never hide the live BigBlueButton WebView behind an opaque dark screen while html5client boots
                                 showLoadingOverlayState.value = false
@@ -580,28 +583,6 @@ class SessionActivity : ComponentActivity() {
                                 val needChatForGreeting = (isWakeTestSession() && !greetingSentFlag) ||
                                     (effectiveGreetingSettings.mode != ChatMessageMode.OFF && !greetingSentFlag)
 
-                                if (inspection.chatInputVisible) {
-                                    wv.evaluateJavascript(
-                                        BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
-                                        null
-                                    )
-                                } else if (SessionStage4Rules.shouldAutoOpenChatPanel(
-                                        alreadyAutoOpenedOnce = chatPanelAutoOpenedOnce,
-                                        chatInputVisible = inspection.chatInputVisible,
-                                        chatSendInFlight = chatSendInFlight,
-                                        audioReadyForModalDismiss = audioReadyForModalDismiss,
-                                        needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell,
-                                        modalBlocking = inspection.modalBlocking,
-                                        chatPanelOpeningInFlight = chatPanelOpeningInFlight
-                                    )
-                                ) {
-                                    lifecycleScope.launch {
-                                        if (webViewRef === wv) {
-                                            ensureMobileChatPanelOpen(wv, markAutoOpenedOnSuccess = true)
-                                        }
-                                    }
-                                }
-
                                 val serverClock = app.container.lmsClient.serverClock
                                 if (!isWakeTestSession() && startTimeMillis > 0L && serverClock.isSynced()) {
                                     isLateJoin = OngoingSessionPolicy.isLateJoin(startTimeMillis, serverNow)
@@ -614,8 +595,41 @@ class SessionActivity : ComponentActivity() {
                                     audioReady = audioReadyForModalDismiss,
                                     greetingAttempts = greetingAttempts,
                                     lastAttemptMillis = lastGreetingAttemptMillis,
-                                    nowMillis = monotonicNow
+                                    nowMillis = monotonicNow,
+                                    chatPanelOpeningInFlight = chatPanelOpeningInFlight,
+                                    sessionDetailsDismissInFlight = sessionDetailsDismissInFlight
                                 )
+
+                                if (inspection.chatInputVisible) {
+                                    wv.evaluateJavascript(
+                                        BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                                        null
+                                    )
+                                } else if (!canSendGreetingNow && SessionStage4Rules.shouldAutoOpenChatPanel(
+                                        alreadyAutoOpenedOnce = chatPanelAutoOpenedOnce,
+                                        chatInputVisible = inspection.chatInputVisible,
+                                        chatSendInFlight = chatSendInFlight,
+                                        audioReadyForModalDismiss = audioReadyForModalDismiss,
+                                        needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell,
+                                        modalBlocking = inspection.modalBlocking,
+                                        chatPanelOpeningInFlight = chatPanelOpeningInFlight
+                                    )
+                                ) {
+                                    chatPanelOpeningInFlight = true
+                                    lifecycleScope.launch {
+                                        try {
+                                            if (webViewRef === wv) {
+                                                ensureMobileChatPanelOpenDetailed(
+                                                    wv,
+                                                    markAutoOpenedOnSuccess = true,
+                                                    alreadyReserved = true
+                                                )
+                                            }
+                                        } finally {
+                                            chatPanelOpeningInFlight = false
+                                        }
+                                    }
+                                }
 
                                 if (isWakeTestSession()) {
                                     if (canSendGreetingNow) {
@@ -1406,13 +1420,24 @@ class SessionActivity : ComponentActivity() {
         lifecycleScope.launch {
             if (delayMillis > 0L) delay(delayMillis)
             if (sessionClosedCleanly || webViewRef !== target) return@launch
-            val result = evalJsString(target, BbbAutomationScripts.FIT_SLIDE_TO_SCREEN_JS)
+            if (userTriggered) {
+                repeat(3) {
+                    runCatching { target.zoomOut() }
+                }
+            }
+            var result = evalJsString(target, BbbAutomationScripts.FIT_SLIDE_TO_SCREEN_JS)
+            if (userTriggered && result == "not_found") {
+                delay(300L)
+                if (sessionClosedCleanly || webViewRef !== target) return@launch
+                result = evalJsString(target, BbbAutomationScripts.FIT_SLIDE_TO_SCREEN_JS)
+            }
             if (userTriggered) {
                 val msg = when (result) {
                     "clicked_fit_to_width", "already_active" -> "اسلاید متناسب با صفحه تنظیم شد."
+                    "chat_covering_slide" -> "برای تنظیم اسلاید ابتدا پنل گپ را ببندید."
                     else -> "نمایش صفحه بازتنظیم شد."
                 }
-                setQuickFeedback(msg, isError = false)
+                setQuickFeedback(msg, isError = result == "chat_covering_slide")
                 logEvent(LogCategory.SESSION, "تنظیم دستی اسلاید روی صفحه ($result).")
             }
         }
@@ -1448,11 +1473,29 @@ class SessionActivity : ComponentActivity() {
         markAutoOpenedOnSuccess: Boolean = false
     ): Boolean {
         if (chatPanelOpeningInFlight) return false
-        chatPanelOpeningInFlight = true
+        return ensureMobileChatPanelOpenDetailed(
+            wv = wv,
+            markAutoOpenedOnSuccess = markAutoOpenedOnSuccess
+        ) == "ready"
+    }
+
+    private suspend fun ensureMobileChatPanelOpenDetailed(
+        wv: WebView,
+        markAutoOpenedOnSuccess: Boolean = false,
+        alreadyReserved: Boolean = false
+    ): String {
+        if (!alreadyReserved) {
+            if (chatPanelOpeningInFlight) return "opening_in_flight"
+            chatPanelOpeningInFlight = true
+        }
         try {
             val app = application as LmsAssistantApp
+            var lastFailure = "chat_waiting"
             repeat(5) {
                 val res = evalJsString(wv, BbbAutomationScripts.OPEN_CHAT_PANEL_JS)
+                if (res.isBlank() || res == "null") {
+                    return "js_empty_or_timeout"
+                }
                 when (res) {
                     "already_open" -> {
                         if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
@@ -1460,23 +1503,33 @@ class SessionActivity : ComponentActivity() {
                             BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
                             null
                         )
-                        return true
+                        return "ready"
                     }
-                    "modal_blocking", "not_found" -> {
-                        return false
+                    "modal_blocking" -> return "modal_blocking"
+                    "chat_input_disabled" -> return "chat_input_disabled"
+                    "not_found" -> return "chat_not_found"
+                    "drawer_already_open" -> {
+                        lastFailure = "drawer_already_open"
+                        delay(350L)
                     }
                     "clicked_users_drawer" -> {
                         delay(550L)
                     }
                     "clicked_public_chat" -> {
                         delay(550L)
-                        if (evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready") {
-                            if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
-                            wv.evaluateJavascript(
-                                BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
-                                null
-                            )
-                            return true
+                        val readyRes = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS)
+                        when (readyRes) {
+                            "ready" -> {
+                                if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
+                                wv.evaluateJavascript(
+                                    BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                                    null
+                                )
+                                return "ready"
+                            }
+                            "input_disabled" -> return "chat_input_disabled"
+                            "", "null" -> return "js_empty_or_timeout"
+                            else -> lastFailure = "chat_waiting"
                         }
                     }
                     else -> {
@@ -1484,15 +1537,20 @@ class SessionActivity : ComponentActivity() {
                     }
                 }
             }
-            val ready = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
-            if (ready) {
-                if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
-                wv.evaluateJavascript(
-                    BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
-                    null
-                )
+            val finalReady = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS)
+            return when (finalReady) {
+                "ready" -> {
+                    if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
+                    wv.evaluateJavascript(
+                        BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                        null
+                    )
+                    "ready"
+                }
+                "input_disabled" -> "chat_input_disabled"
+                "", "null" -> "js_empty_or_timeout"
+                else -> lastFailure
             }
-            return ready
         } finally {
             chatPanelOpeningInFlight = false
         }
@@ -1507,12 +1565,17 @@ class SessionActivity : ComponentActivity() {
         text: String,
         allowAutoOpenPanel: Boolean = true
     ): String {
-        val panelOpened = if (allowAutoOpenPanel) {
-            ensureMobileChatPanelOpen(wv, markAutoOpenedOnSuccess = true)
+        val panelStatus = if (allowAutoOpenPanel) {
+            ensureMobileChatPanelOpenDetailed(wv, markAutoOpenedOnSuccess = true)
         } else {
-            evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
+            when (val readyRes = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS)) {
+                "ready" -> "ready"
+                "input_disabled" -> "input_disabled"
+                "", "null" -> "js_empty_or_timeout"
+                else -> "chat_waiting"
+            }
         }
-        if (!panelOpened) return "panel_closed"
+        if (panelStatus != "ready") return panelStatus
 
         val sendTime = monotonicNowMillis()
         lastSentMessageNorm = PersianTextUtils.normalizePersianForMatch(text)
@@ -1620,6 +1683,14 @@ class SessionActivity : ComponentActivity() {
                         LogCategory.MESSAGE,
                         "ارسال تأییدشده پیام «$text» ($result) — $reason",
                         classTitle = classTitle
+                    )
+                } else if (kind == ActiveMessageKind.GREETING && SessionStage4Rules.isTransientChatFailure(result)) {
+                    greetingSentFlag = false
+                    greetingAttempts = (greetingAttempts - 1).coerceAtLeast(0)
+                    updateGreetingStep(SessionStepStatus.PENDING)
+                    logEvent(
+                        LogCategory.SESSION,
+                        "تلاش ارسال سلام موقتاً به تعویق افتاد (وضعیت: $result)؛ شمارنده تلاش مصرف نشد."
                     )
                 } else {
                     when (kind) {
@@ -2658,6 +2729,15 @@ internal object SessionStage4Rules {
         return needPanelForGreetingOrFarewell
     }
 
+    val TRANSIENT_CHAT_FAILURES: Set<String> = setOf(
+        "opening_in_flight",
+        "modal_blocking",
+        "chat_input_disabled",
+        "input_disabled"
+    )
+
+    fun isTransientChatFailure(result: String): Boolean = result in TRANSIENT_CHAT_FAILURES
+
     fun canAttemptGreeting(
         alreadySent: Boolean,
         chatSendInFlight: Boolean,
@@ -2665,9 +2745,12 @@ internal object SessionStage4Rules {
         audioReady: Boolean,
         greetingAttempts: Int,
         lastAttemptMillis: Long,
-        nowMillis: Long
+        nowMillis: Long,
+        chatPanelOpeningInFlight: Boolean = false,
+        sessionDetailsDismissInFlight: Boolean = false
     ): Boolean {
         if (alreadySent || chatSendInFlight || modalBlocking || !audioReady) return false
+        if (chatPanelOpeningInFlight || sessionDetailsDismissInFlight) return false
         if (greetingAttempts >= MAX_GREETING_ATTEMPTS) return false
         if (lastAttemptMillis > 0L && nowMillis - lastAttemptMillis < GREETING_MIN_INTERVAL_MILLIS) return false
         return true

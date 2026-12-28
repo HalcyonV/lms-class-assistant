@@ -243,7 +243,8 @@ class Stage13LmsAndWakeTestFixesTest {
         val src = readSource("app/src/main/java/com/example/session/SessionActivity.kt")
         assertTrue(src.contains("private var chatPanelOpeningInFlight = false"))
         assertTrue(src.contains("if (chatPanelOpeningInFlight) return false"))
-        assertTrue(src.contains("ensureMobileChatPanelOpen(wv, markAutoOpenedOnSuccess = true)"))
+        assertTrue(src.contains("if (chatPanelOpeningInFlight) return \"opening_in_flight\""))
+        assertTrue(src.contains("ensureMobileChatPanelOpenDetailed(wv, markAutoOpenedOnSuccess = true)"))
         assertFalse(
             "Must not prematurely set chatPanelAutoOpenedOnce before opening succeeds",
             src.contains("if (allowAutoOpen) chatPanelAutoOpenedOnce = true")
@@ -524,32 +525,32 @@ class Stage13LmsAndWakeTestFixesTest {
         ClassScheduler.cancelWakeUpTest(context)
     }
 
-    // --- Item 6: Version 1.3 / versionCode 17 & unchanged v1.0.0 tag/links ---
+    // --- Item 6: Version 1.4 / versionCode 18 & unchanged v1.0.0 tag/links ---
     @Test
-    fun `item6 version bumped to 1_3 code 17 consistently while keeping v1_0_0 tag and README rule`() {
-        assertEquals("1.3", BuildConfig.VERSION_NAME)
-        assertEquals(17, BuildConfig.VERSION_CODE)
+    fun `item6 version bumped to 1_4 code 18 consistently while keeping v1_0_0 tag and README rule`() {
+        assertEquals("1.4", BuildConfig.VERSION_NAME)
+        assertEquals(18, BuildConfig.VERSION_CODE)
 
         val versionJson = JSONObject(File(projectRoot(), "docs/version.json").readText())
         assertEquals(
             setOf("versionCode", "versionName", "minSupportedVersionCode", "downloadUrl"),
             versionJson.keys().asSequence().toSet()
         )
-        assertEquals(17, versionJson.getInt("versionCode"))
-        assertEquals("1.3", versionJson.getString("versionName"))
+        assertEquals(18, versionJson.getInt("versionCode"))
+        assertEquals("1.4", versionJson.getString("versionName"))
         assertEquals(1, versionJson.getInt("minSupportedVersionCode"))
         assertEquals("https://halcyonv.github.io/lms-class-assistant/", versionJson.getString("downloadUrl"))
 
         val html = File(projectRoot(), "docs/index.html").readText()
-        assertTrue(html.contains("نسخه فعلی: 1.3"))
+        assertTrue(html.contains("نسخه فعلی: 1.4"))
         assertTrue(html.contains("releases/download/v1.0.0/lms-assistant.apk"))
         assertTrue(html.contains("releases/tag/v1.0.0"))
-        assertFalse(html.contains("v1.3"))
+        assertFalse(html.contains("v1.4"))
 
         val readme = File(projectRoot(), "README.md").readText()
         assertNotNull(readme)
         assertTrue(readme.contains("نیمکت"))
-        assertTrue(readme.lines().any { it.trim() == "1.3" })
+        assertTrue(readme.lines().any { it.trim() == "1.4" })
         assertTrue(readme.contains("## Versioning Rule"))
     }
 }
