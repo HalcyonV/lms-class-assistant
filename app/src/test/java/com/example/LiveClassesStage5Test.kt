@@ -108,7 +108,7 @@ class LiveClassesStage5Test {
                         batteryUnrestricted = true,
                         fullScreenIntentGranted = true
                     ),
-                    hasCredentials = true,
+                    hasActiveSession = true,
                     maskedUsername = "401***123",
                     syncState = SyncBannerState.Idle,
                     onLoginClick = {},
@@ -394,7 +394,7 @@ class LiveClassesStage5Test {
                         batteryUnrestricted = true,
                         fullScreenIntentGranted = true
                     ),
-                    hasCredentials = true,
+                    hasActiveSession = true,
                     maskedUsername = "401***123",
                     syncState = SyncBannerState.Syncing(refreshReason),
                     onLoginClick = {},

@@ -23,7 +23,17 @@ object BbbAutomationScripts {
      */
     val INSPECT_BBB_ROOM_JS: String = """
         (function() {
-          function norm(s) { return (s || '').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase(); }
+          function norm(s) {
+            return (s || '')
+              .replace(/[يىے]/g, 'ی')
+              .replace(/ك/g, 'ک')
+              .replace(/ة/g, 'ه')
+              .replace(/[\u00ad\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+              .replace(/[\u00a0\u200b\u200c]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .toLowerCase();
+          }
           function isVis(el) {
             if (!el) return false;
             var r = el.getBoundingClientRect();
@@ -32,9 +42,23 @@ object BbbAutomationScripts {
           function btnLabel(el) {
             return norm((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-test') || '') + ' ' + (el.getAttribute('title') || ''));
           }
+          function extractNonChatText(root) {
+            if (!root) return '';
+            try {
+              var clone = root.cloneNode(true);
+              var excluded = clone.querySelectorAll('[data-test="chatMessages"], [data-test="publicChat"], script, style, noscript');
+              for (var ex = 0; ex < excluded.length; ex++) {
+                if (excluded[ex].parentNode) excluded[ex].parentNode.removeChild(excluded[ex]);
+              }
+              return (clone.textContent || '').trim();
+            } catch (e) {
+              return '';
+            }
+          }
           var bodyEl = document.body;
           var bodyText = (bodyEl ? (bodyEl.innerText || '') : '').trim();
-          var bodyNorm = norm(bodyText);
+          var nonChatText = extractNonChatText(bodyEl);
+          var nonChatNorm = norm(nonChatText);
           var appRoot = document.querySelector('#app, #root, main#app');
           var hasAppRoot = !!appRoot;
           var childCount = appRoot ? appRoot.children.length : (bodyEl ? bodyEl.children.length : 0);
@@ -93,41 +117,55 @@ object BbbAutomationScripts {
           else if (modalOpen) audioState = 'modal_open';
           else if (audioDisconnected) audioState = 'disconnected';
 
-          var isWaitingForClass = (bodyNorm.includes('هنوز بیش از') && (bodyNorm.includes('تا شروع') || bodyNorm.includes('باقی مانده'))) ||
-                                  bodyNorm.includes('تا شروع برگزاری باقی مانده') ||
-                                  bodyNorm.includes('در شروع زمان برگزاری وارد جلسه شوید') ||
-                                  bodyNorm.includes('جلسه هنوز شروع نشده') ||
-                                  bodyNorm.includes('زمان شروع جلسه فرا نرسیده') ||
-                                  bodyNorm.includes('منتظر شروع جلسه') ||
-                                  bodyNorm.includes('waiting for the meeting to start') ||
-                                  bodyNorm.includes('has not started yet');
+          var isWaitingForClass = (nonChatNorm.includes('هنوز بیش از') && (nonChatNorm.includes('تا شروع') || nonChatNorm.includes('باقی مانده'))) ||
+                                  nonChatNorm.includes('تا شروع برگزاری باقی مانده') ||
+                                  nonChatNorm.includes('در شروع زمان برگزاری وارد جلسه شوید') ||
+                                  nonChatNorm.includes('جلسه هنوز شروع نشده') ||
+                                  nonChatNorm.includes('زمان شروع جلسه فرا نرسیده') ||
+                                  nonChatNorm.includes('منتظر شروع جلسه') ||
+                                  nonChatNorm.includes('هنوز جلسه فعال نشده') ||
+                                  nonChatNorm.includes('جلسه هنوز فعال نشده') ||
+                                  nonChatNorm.includes('تخمین زمان انتظار') ||
+                                  nonChatNorm.includes('در انتظار شروع') ||
+                                  nonChatNorm.includes('در انتظار فعال شدن') ||
+                                  nonChatNorm.includes('در انتظار ورود استاد') ||
+                                  nonChatNorm.includes('منتظر فعال شدن') ||
+                                  nonChatNorm.includes('منتظر ورود استاد') ||
+                                  nonChatNorm.includes('منتظر تایید') ||
+                                  nonChatNorm.includes('هنوز باز نشده') ||
+                                  nonChatNorm.includes('waiting for the meeting to start') ||
+                                  nonChatNorm.includes('waiting for moderator') ||
+                                  nonChatNorm.includes('waiting for a moderator') ||
+                                  nonChatNorm.includes('guest lobby') ||
+                                  nonChatNorm.includes('session is not active') ||
+                                  nonChatNorm.includes('has not started yet');
 
           var hasMeetingEndedText = !isWaitingForClass && (
-                                    bodyNorm.includes('جلسه پایان یافته') ||
-                                    bodyNorm.includes('جلسه به پایان رسید') ||
-                                    bodyNorm.includes('کلاس پایان یافته') ||
-                                    bodyNorm.includes('کلاس به پایان رسید') ||
-                                    bodyNorm.includes('اتاق بسته شد') ||
-                                    bodyNorm.includes('meeting has ended') ||
-                                    bodyNorm.includes('this meeting has ended') ||
-                                    bodyNorm.includes('session has ended') ||
-                                    bodyNorm.includes('the meeting was ended'));
+                                    nonChatNorm.includes('جلسه پایان یافته') ||
+                                    nonChatNorm.includes('جلسه به پایان رسید') ||
+                                    nonChatNorm.includes('کلاس پایان یافته') ||
+                                    nonChatNorm.includes('کلاس به پایان رسید') ||
+                                    nonChatNorm.includes('اتاق بسته شد') ||
+                                    nonChatNorm.includes('meeting has ended') ||
+                                    nonChatNorm.includes('this meeting has ended') ||
+                                    nonChatNorm.includes('session has ended') ||
+                                    nonChatNorm.includes('the meeting was ended'));
 
           var hasErrorText = !isWaitingForClass && (
-                             bodyNorm.includes('صفحه مورد نظر یافت نشد') ||
+                             nonChatNorm.includes('صفحه مورد نظر یافت نشد') ||
                              hasMeetingEndedText ||
-                             bodyNorm.includes('failed to join') ||
-                             bodyNorm.includes('unable to connect') ||
-                             bodyNorm.includes('could not connect') ||
-                             bodyNorm.includes('invalid session') ||
-                             bodyNorm.includes('session token') ||
-                             bodyNorm.includes('توکن نامعتبر') ||
-                             bodyNorm.includes('نشست نامعتبر') ||
-                             bodyNorm.includes('browser not supported') ||
-                             bodyNorm.includes('update your browser') ||
-                             bodyNorm.includes('مرورگر پشتیبانی') ||
-                             bodyNorm.includes('404 not found') ||
-                             bodyNorm.includes('error 404'));
+                             nonChatNorm.includes('failed to join') ||
+                             nonChatNorm.includes('unable to connect') ||
+                             nonChatNorm.includes('could not connect') ||
+                             nonChatNorm.includes('invalid session') ||
+                             nonChatNorm.includes('session token') ||
+                             nonChatNorm.includes('توکن نامعتبر') ||
+                             nonChatNorm.includes('نشست نامعتبر') ||
+                             nonChatNorm.includes('browser not supported') ||
+                             nonChatNorm.includes('update your browser') ||
+                             nonChatNorm.includes('مرورگر پشتیبانی') ||
+                             nonChatNorm.includes('404 not found') ||
+                             nonChatNorm.includes('error 404'));
           var errorSnippet = hasErrorText ? visibleSnippet : '';
           var hasMeetingShell = !!document.querySelector('[data-test="actionsBar"], [data-test="presentationTitle"], [data-test="audioModal"], [data-test="chatButton"], [data-test="navbar"]');
           var inMeeting = !isWaitingForClass && !hasErrorText && (hasSlides || hasUsersList || chatInputVisible || chatToggleAvailable || usersToggleAvailable || audioState !== 'unknown' || hasMeetingShell);
@@ -265,19 +303,103 @@ object BbbAutomationScripts {
     """.trimIndent()
 
     /**
+     * Shared read-only JS helper that refreshes moderator/presenter and current-user caches
+     * from BigBlueButton's user list DOM without clicking or modifying any control.
+     */
+    private val REFRESH_USER_CACHE_JS_FN: String = """
+          function normText(s) {
+            return (s || '')
+              .replace(/[يىے]/g, 'ی')
+              .replace(/ك/g, 'ک')
+              .replace(/ة/g, 'ه')
+              .replace(/[\u00ad\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+              .replace(/[\u00a0\u200b\u200c]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .toLowerCase();
+          }
+          function stripRoleSuffix(name) {
+            return (name || '')
+              .replace(/\s*\((?:you|شما|moderator|presenter|مدیر|ناظر|ارائه‌دهنده|ارائه دهنده|استاد)\)\s*$/ig, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+          }
+          function refreshUserCache() {
+            var cache = window.__uiLmsModeratorCache || { names: {}, ids: {} };
+            if (!cache.names) cache.names = {};
+            if (!cache.ids) cache.ids = {};
+            var idByName = window.__uiLmsUserIdByName || {};
+            var userItems = document.querySelectorAll('[data-test="userListItem"], [data-test="userListItemCurrent"], [data-test^="userListItem"]');
+            for (var u = 0; u < userItems.length; u++) {
+              var item = userItems[u];
+              var dt = (item.getAttribute('data-test') || '').toLowerCase();
+              var uid = (item.getAttribute('data-user-id') || item.getAttribute('data-userid') || '').trim();
+              var nameEl = item.querySelector('[data-test="userListItemName"], [class*="userName" i], span[aria-label], [class*="name" i]');
+              var rawName = nameEl ? (nameEl.innerText || nameEl.textContent || '') : (item.innerText || item.textContent || '');
+              var cleanName = stripRoleSuffix(rawName.split('\n')[0] || rawName);
+              var nName = normText(cleanName);
+              if (nName && uid) idByName[nName] = uid;
+              var rawItemNorm = normText((item.innerText || '') + ' ' + (item.getAttribute('aria-label') || '') + ' ' + dt);
+              var isCurrent = (dt === 'userlistitemcurrent') || item.matches('[data-test="userListItemCurrent"]') || /\(\s*(?:you|شما)\s*\)/i.test(rawName);
+              if (isCurrent) {
+                if (nName) window.__uiLmsCurrentUserName = nName;
+                if (uid) window.__uiLmsCurrentUserId = uid;
+              }
+              var roleAttr = (item.getAttribute('data-role') || '').toUpperCase();
+              var hasModBadge = roleAttr === 'MODERATOR' ||
+                                dt.includes('moderator') ||
+                                dt.includes('presenter') ||
+                                !!item.querySelector('[data-test*="moderator" i], [data-test*="presenter" i], [data-icon="presenter"], [class*="moderator" i], [class*="presenter" i], [aria-label*="moderator" i], [aria-label*="presenter" i], [aria-label*="مدیر"], [aria-label*="ناظر"], [aria-label*="ارائه"], [aria-label*="استاد"], [title*="moderator" i], [title*="presenter" i], [title*="مدیر"], [title*="ارائه"]') ||
+                                /\(\s*(?:moderator|presenter|مدیر|ناظر|ارائه‌دهنده|ارائه دهنده|استاد)\s*\)/i.test(rawItemNorm);
+              if (hasModBadge) {
+                if (nName) cache.names[nName] = true;
+                if (uid) cache.ids[uid] = true;
+              }
+            }
+            window.__uiLmsModeratorCache = cache;
+            window.__uiLmsUserIdByName = idByName;
+            return cache;
+          }
+    """.trimIndent()
+
+    /**
      * Opens the mobile BBB Public Chat side panel step by step:
      * 1. Returns 'already_open' if the public chat input is already visible.
      * 2. Clicks Public Chat button if visible ('clicked_public_chat').
      * 3. Otherwise clicks mobile Users / sidebar toggle button ('clicked_users_drawer').
+     * Dispatches resize, scrolls public chat to bottom, and refreshes moderator/current-user caches.
      * Explicitly refuses microphone, webcam, screen share, echo test, and leave-audio buttons.
      */
     val OPEN_CHAT_PANEL_JS: String = """
         (function() {
-          function norm(s) { return (s || '').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase(); }
+          $REFRESH_USER_CACHE_JS_FN
+          function norm(s) { return normText(s); }
           function isVisible(el) {
             if (!el || el.disabled) return false;
             var rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
+          }
+          function isPrivateChat(el) {
+            if (!el || !el.closest) return false;
+            return !!el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]');
+          }
+          function scrollPublicChatToBottom() {
+            var containers = document.querySelectorAll('[data-test="chatMessages"], [data-test="publicChat"]');
+            for (var c = 0; c < containers.length; c++) {
+              if (!isPrivateChat(containers[c])) {
+                containers[c].scrollTop = containers[c].scrollHeight;
+              }
+            }
+          }
+          function afterOpenNotify() {
+            try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+            scrollPublicChatToBottom();
+            refreshUserCache();
+            setTimeout(function() {
+              try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+              scrollPublicChatToBottom();
+              refreshUserCache();
+            }, 150);
           }
           function forbidden(t) {
             return t.includes('microphone') || t.includes('میکروفون') ||
@@ -288,14 +410,17 @@ object BbbAutomationScripts {
                    t.includes('leave audio') || t.includes('خروج از صوت') ||
                    t.includes('logout') || t.includes('خروج');
           }
+          refreshUserCache();
           var input = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
-          if (isVisible(input)) return 'already_open';
+          if (isVisible(input)) {
+            afterOpenNotify();
+            return 'already_open';
+          }
 
           // Step 1: Prefer explicit Public Chat button (works on desktop and once mobile drawer is open)
           var chatBtnSelectors = [
             '[data-test="chatButton"]',
             '[data-test="publicChat"]',
-            '[data-test="chatTitle"]',
             'button[aria-label*="Public Chat" i]',
             'button[aria-label*="چت عمومی"]',
             'button[aria-label*="گفتگوی عمومی"]'
@@ -304,6 +429,7 @@ object BbbAutomationScripts {
             var el = document.querySelector(chatBtnSelectors[s]);
             if (isVisible(el)) {
               el.click();
+              afterOpenNotify();
               return 'clicked_public_chat';
             }
           }
@@ -315,6 +441,7 @@ object BbbAutomationScripts {
             if (!lbl || forbidden(lbl) || lbl.includes('بستن') || lbl.includes('close')) continue;
             if (lbl.includes('public chat') || lbl.includes('چت عمومی') || lbl.includes('گفتگوی عمومی') || lbl === 'چت' || lbl === 'گفتگو') {
               b.click();
+              afterOpenNotify();
               return 'clicked_public_chat';
             }
           }
@@ -332,6 +459,7 @@ object BbbAutomationScripts {
             var dr = document.querySelector(drawerSelectors[d]);
             if (isVisible(dr)) {
               dr.click();
+              afterOpenNotify();
               return 'clicked_users_drawer';
             }
           }
@@ -352,39 +480,323 @@ object BbbAutomationScripts {
     """.trimIndent()
 
     /**
-     * Installs a DOM MutationObserver watching public chat messages and forwarding them to Kotlin.
+     * Builds a safe MutationObserver script watching ONLY the public chat container.
+     * - Escapes [currentUserName] via JSONObject.quote to prevent script injection.
+     * - Single-level msgListItem / chatMessage selection with separate text, sender, and timestamp extraction.
+     * - Ignores private chat containers and system/welcome rows (no fake default participant name).
+     * - Tracks processed nodes in a WeakSet and computes stable fingerprints without DOM indices.
+     * - Marks initial-scan and post-remount messages as isPreJoin.
+     * - Debounces observer callbacks at 200ms and scopes message observation strictly to the chat container.
+     * - Emits to window.AndroidBbbBridge.onChatMessageV2 with fallback to onChatMessage.
      */
-    val INSTALL_CHAT_OBSERVER_JS: String = """
-        (function() {
-          if (window.__uiLmsChatObserverInstalled) return 'already';
-          window.__uiLmsChatObserverInstalled = true;
-          var seen = new Set();
-          function emitMessages() {
-            var nodes = document.querySelectorAll('[data-test="chatUserMessageText"], [data-test="msgItem"], .chat-message, [class*="messageText"]');
-            nodes.forEach(function(node, idx) {
-              var text = (node.innerText || node.textContent || '').trim();
-              if (!text || text.length > 500) return;
-              var id = node.getAttribute('data-msg-id') || (idx + ':' + text.slice(0, 60));
-              if (seen.has(id)) return;
-              seen.add(id);
-              var container = node.closest('[data-test="chatMessage"], li, [class*="item"]') || node.parentElement;
-              var senderEl = container ? container.querySelector('[data-test="chatUserMessageName"], [class*="name"], strong') : null;
-              var sender = senderEl ? (senderEl.innerText || '').trim() : 'شرکت‌کننده';
-              if (window.AndroidBbbBridge && window.AndroidBbbBridge.onChatMessage) {
-                window.AndroidBbbBridge.onChatMessage(id, sender, text);
+    fun buildInstallChatObserverJs(currentUserName: String): String {
+        val quotedUser = JSONObject.quote(currentUserName.trim())
+        return """
+            (function() {
+              var configuredCurrentUser = $quotedUser;
+              $REFRESH_USER_CACHE_JS_FN
+              var normConfiguredUser = normText(stripRoleSuffix(configuredCurrentUser));
+              if (normConfiguredUser) {
+                window.__uiLmsCurrentUserName = window.__uiLmsCurrentUserName || normConfiguredUser;
               }
-            });
+              if (window.__uiLmsChatObserverInstalled) return 'already';
+              window.__uiLmsChatObserverInstalled = true;
+
+              var DEBOUNCE_MS = 200;
+              var processedNodes = new WeakSet();
+              var seenFingerprints = new Set();
+              var currentContainer = null;
+              var containerObserver = null;
+              var mountObserver = null;
+              var scanTimer = null;
+              var mountTimer = null;
+              var lastSender = '';
+              var lastSenderId = null;
+              var lastSenderIsSelf = false;
+              var lastSenderIsInstructor = false;
+
+              function hashStr(str) {
+                var h = 2166136261;
+                for (var p = 0; p < str.length; p++) {
+                  h ^= str.charCodeAt(p);
+                  h = Math.imul(h, 16777619);
+                }
+                return (h >>> 0).toString(16);
+              }
+
+              function isPrivateChatContainer(el) {
+                if (!el) return false;
+                if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) {
+                  return true;
+                }
+                var aria = normText((el.getAttribute && el.getAttribute('aria-label')) || '');
+                if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) {
+                  return true;
+                }
+                return false;
+              }
+
+              function findPublicChatContainer() {
+                var candidates = document.querySelectorAll('[data-test="chatMessages"], [data-test="publicChat"]');
+                for (var c = 0; c < candidates.length; c++) {
+                  var cand = candidates[c];
+                  if (!isPrivateChatContainer(cand)) return cand;
+                }
+                return null;
+              }
+
+              function isSystemMessageRow(node) {
+                if (!node) return true;
+                var dt = (node.getAttribute('data-test') || '').toLowerCase();
+                if (dt.includes('system') || dt === 'chatwelcomemessage') return true;
+                var cls = (node.className && typeof node.className === 'string') ? node.className.toLowerCase() : '';
+                if (cls.includes('systemmessage') || cls.includes('welcome')) return true;
+                if (node.querySelector && node.querySelector('[data-test="systemMessage"], [data-test="chatWelcomeMessage"], [class*="systemMessage" i]')) {
+                  return true;
+                }
+                return false;
+              }
+
+              function extractMessageText(node) {
+                var textEl = node.querySelector('[data-test="chatUserMessageText"], [data-test="messageText"], [class*="messageText" i]');
+                if (textEl) {
+                  return (textEl.innerText || textEl.textContent || '').trim();
+                }
+                try {
+                  var clone = node.cloneNode(true);
+                  var meta = clone.querySelectorAll('[data-test="chatUserMessageName"], [data-test="msgName"], [class*="userName" i], [class*="senderName" i], time, [data-test="chatUserMessageTime"], [data-test="msgTime"], [class*="time" i], header');
+                  for (var m = 0; m < meta.length; m++) {
+                    if (meta[m].parentNode) meta[m].parentNode.removeChild(meta[m]);
+                  }
+                  return (clone.textContent || '').trim();
+                } catch (e) {
+                  return '';
+                }
+              }
+
+              function extractSenderRaw(node) {
+                var senderEl = node.querySelector('[data-test="chatUserMessageName"], [data-test="msgName"], [class*="userName" i], [class*="senderName" i], header strong');
+                if (!senderEl) return '';
+                return (senderEl.innerText || senderEl.textContent || '').trim();
+              }
+
+              function extractTimestamp(node) {
+                var timeEl = node.querySelector('time, [data-test="chatUserMessageTime"], [data-test="msgTime"], [class*="time" i]');
+                if (!timeEl) return '';
+                return ((timeEl.getAttribute && timeEl.getAttribute('datetime')) || timeEl.innerText || timeEl.textContent || '').trim();
+              }
+
+              function resolveSenderId(node, normSender) {
+                var attrId = (node.getAttribute('data-user-id') || node.getAttribute('data-userid') || node.getAttribute('data-sender-id') || '').trim();
+                if (attrId) return attrId;
+                var senderNode = node.querySelector('[data-user-id], [data-userid], [data-sender-id]');
+                if (senderNode) {
+                  var innerId = (senderNode.getAttribute('data-user-id') || senderNode.getAttribute('data-userid') || senderNode.getAttribute('data-sender-id') || '').trim();
+                  if (innerId) return innerId;
+                }
+                var idByName = window.__uiLmsUserIdByName || {};
+                if (normSender && idByName[normSender]) return idByName[normSender];
+                if (normSender) return 'name:' + hashStr(normSender);
+                return null;
+              }
+
+              function computeStableFingerprint(node, normSender, timestamp, text) {
+                var explicitId = (node.getAttribute('data-msg-id') || node.getAttribute('data-message-id') || node.getAttribute('data-test-id') || node.getAttribute('id') || '').trim();
+                if (explicitId) return 'id:' + explicitId;
+                var msgTextEl = node.querySelector('[data-msg-id], [data-message-id]');
+                if (msgTextEl) {
+                  var innerMsgId = (msgTextEl.getAttribute('data-msg-id') || msgTextEl.getAttribute('data-message-id') || '').trim();
+                  if (innerMsgId) return 'id:' + innerMsgId;
+                }
+                var key = (normSender || '') + '|' + normText(timestamp) + '|' + normText(text).slice(0, 120);
+                return 'fp:' + hashStr(key);
+              }
+
+              function emitMessage(payloadObj) {
+                var bridge = window.AndroidBbbBridge;
+                if (!bridge) return;
+                if (bridge.onChatMessageV2) {
+                  bridge.onChatMessageV2(JSON.stringify(payloadObj));
+                } else if (bridge.onChatMessage) {
+                  bridge.onChatMessage(payloadObj.id, payloadObj.sender, payloadObj.text);
+                }
+              }
+
+              function scanContainer(container, isPreJoin) {
+                if (!container || isPrivateChatContainer(container)) return;
+                var modCache = refreshUserCache();
+                var activeCurrentUser = normText(stripRoleSuffix(window.__uiLmsCurrentUserName || normConfiguredUser || ''));
+                var activeCurrentUserId = window.__uiLmsCurrentUserId || '';
+                var rows = container.querySelectorAll('[data-test="msgListItem"], [data-test="chatMessage"]');
+                for (var r = 0; r < rows.length; r++) {
+                  var node = rows[r];
+                  if (processedNodes.has(node)) continue;
+                  if (isPrivateChatContainer(node)) continue;
+                  // Single-level selection: skip wrapper rows that contain another matching message element
+                  if (node.querySelector('[data-test="msgListItem"], [data-test="chatMessage"]')) continue;
+                  if (isSystemMessageRow(node)) {
+                    processedNodes.add(node);
+                    continue;
+                  }
+
+                  var text = extractMessageText(node);
+                  if (!text || text.length > 500) {
+                    processedNodes.add(node);
+                    continue;
+                  }
+                  var timestamp = extractTimestamp(node);
+                  var rawSenderLabel = extractSenderRaw(node);
+                  var groupNode = (node.parentElement && node.parentElement.closest) ? node.parentElement.closest('[data-test="msgListItem"]') : null;
+                  var validGroupNode = (groupNode && container.contains(groupNode) && !isPrivateChatContainer(groupNode)) ? groupNode : null;
+                  if (validGroupNode) {
+                    if (!rawSenderLabel) rawSenderLabel = extractSenderRaw(validGroupNode);
+                    if (!timestamp) timestamp = extractTimestamp(validGroupNode);
+                  }
+                  var metaSource = (validGroupNode && !extractSenderRaw(node)) ? validGroupNode : node;
+
+                  var sender = '';
+                  var senderId = null;
+                  var isSelf = false;
+                  var isInstructor = false;
+
+                  if (rawSenderLabel) {
+                    sender = stripRoleSuffix(rawSenderLabel);
+                    var normSender = normText(sender);
+                    senderId = resolveSenderId(node, normSender) || (metaSource !== node ? resolveSenderId(metaSource, normSender) : null);
+                    var selfByAttr = (node.getAttribute('data-is-self') === 'true') || (metaSource.getAttribute('data-is-self') === 'true') || /\(\s*(?:you|شما)\s*\)/i.test(rawSenderLabel);
+                    isSelf = selfByAttr ||
+                             (!!activeCurrentUserId && !!senderId && senderId === activeCurrentUserId) ||
+                             (!!activeCurrentUser && !!normSender && normSender === activeCurrentUser) ||
+                             (!!normConfiguredUser && !!normSender && normSender === normConfiguredUser);
+                    var roleAttr = ((node.getAttribute('data-role') || metaSource.getAttribute('data-role') || '')).toUpperCase();
+                    var badgeMod = roleAttr === 'MODERATOR' ||
+                                   /\(\s*(?:moderator|presenter|مدیر|ناظر|ارائه‌دهنده|ارائه دهنده|استاد)\s*\)/i.test(rawSenderLabel) ||
+                                   !!metaSource.querySelector('[data-test*="moderator" i], [data-test*="presenter" i], [class*="moderator" i], [class*="presenter" i], [aria-label*="moderator" i], [aria-label*="presenter" i], [aria-label*="مدیر"], [aria-label*="ارائه"], [aria-label*="استاد"]');
+                    isInstructor = badgeMod ||
+                                   (!!senderId && !!(modCache.ids && modCache.ids[senderId])) ||
+                                   (!!normSender && !!(modCache.names && modCache.names[normSender]));
+                    lastSender = sender;
+                    lastSenderId = senderId;
+                    lastSenderIsSelf = isSelf;
+                    lastSenderIsInstructor = isInstructor;
+                  } else if (lastSender) {
+                    sender = lastSender;
+                    senderId = lastSenderId;
+                    isSelf = lastSenderIsSelf;
+                    isInstructor = lastSenderIsInstructor;
+                  }
+
+                  var normSenderForFp = normText(sender);
+                  var fingerprint = computeStableFingerprint(node, normSenderForFp, timestamp, text);
+                  processedNodes.add(node);
+                  if (seenFingerprints.has(fingerprint)) continue;
+                  seenFingerprints.add(fingerprint);
+
+                  emitMessage({
+                    id: fingerprint,
+                    senderId: senderId,
+                    sender: sender,
+                    text: text,
+                    timestamp: timestamp,
+                    isSelf: isSelf,
+                    isInstructor: isInstructor,
+                    isPreJoin: !!isPreJoin
+                  });
+                }
+              }
+
+              function scheduleContainerScan(isPreJoin) {
+                if (scanTimer) clearTimeout(scanTimer);
+                scanTimer = setTimeout(function() {
+                  scanTimer = null;
+                  if (currentContainer && document.body && document.body.contains(currentContainer)) {
+                    scanContainer(currentContainer, isPreJoin);
+                  }
+                }, DEBOUNCE_MS);
+              }
+
+              function attachToPublicChatContainer() {
+                var nextContainer = findPublicChatContainer();
+                if (nextContainer === currentContainer) return;
+                if (containerObserver) {
+                  try { containerObserver.disconnect(); } catch (e) {}
+                  containerObserver = null;
+                }
+                if (scanTimer) {
+                  clearTimeout(scanTimer);
+                  scanTimer = null;
+                }
+                currentContainer = nextContainer;
+                // Reset grouping state on container mount/remount
+                lastSender = '';
+                lastSenderId = null;
+                lastSenderIsSelf = false;
+                lastSenderIsInstructor = false;
+                if (!currentContainer) return;
+                containerObserver = new MutationObserver(function() {
+                  scheduleContainerScan(false);
+                });
+                containerObserver.observe(currentContainer, { childList: true, subtree: true });
+                scanContainer(currentContainer, true);
+              }
+
+              try {
+                if (!document.body) {
+                  window.__uiLmsChatObserverInstalled = false;
+                  return 'no_body';
+                }
+                refreshUserCache();
+                attachToPublicChatContainer();
+                mountObserver = new MutationObserver(function() {
+                  if (mountTimer) clearTimeout(mountTimer);
+                  mountTimer = setTimeout(function() {
+                    mountTimer = null;
+                    attachToPublicChatContainer();
+                  }, DEBOUNCE_MS);
+                });
+                mountObserver.observe(document.body, { childList: true, subtree: true });
+                return 'installed';
+              } catch (e) {
+                window.__uiLmsChatObserverInstalled = false;
+                return 'error';
+              }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Backwards-compatible alias for installing the public chat observer with no explicit user name.
+     */
+    val INSTALL_CHAT_OBSERVER_JS: String by lazy { buildInstallChatObserverJs("") }
+
+    /**
+     * Fits the presentation slide cleanly inside the viewport by scrolling to top,
+     * dispatching a resize event, and clicking the inactive fitToWidth control if present.
+     */
+    val FIT_SLIDE_TO_SCREEN_JS: String = """
+        (function() {
+          window.scrollTo(0, 0);
+          try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+          var selectors = [
+            'button[data-test="fitToWidth"]',
+            '[data-test="fitToWidth"]',
+            'button[aria-label*="Fit to width" i]',
+            'button[aria-label*="متناسب با عرض"]'
+          ];
+          for (var i = 0; i < selectors.length; i++) {
+            var btn = document.querySelector(selectors[i]);
+            if (!btn || btn.disabled) continue;
+            var r = btn.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            var pressed = (btn.getAttribute('aria-pressed') || '').toLowerCase() === 'true';
+            var cls = (btn.className && typeof btn.className === 'string') ? btn.className.toLowerCase() : '';
+            var isActive = pressed || cls.includes('active') || cls.includes('selected');
+            if (isActive) return 'already_active';
+            btn.click();
+            try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+            return 'clicked_fit_to_width';
           }
-          try {
-            if (!document.body) return 'no_body';
-            var observer = new MutationObserver(function() { emitMessages(); });
-            observer.observe(document.body, { childList: true, subtree: true });
-            emitMessages();
-            return 'installed';
-          } catch (e) {
-            window.__uiLmsChatObserverInstalled = false;
-            return 'error';
-          }
+          return 'not_found';
         })();
     """.trimIndent()
 
@@ -396,8 +808,26 @@ object BbbAutomationScripts {
         val quoted = JSONObject.quote(messageText)
         return """
             (function() {
+              function isPrivateEl(el) {
+                if (!el) return false;
+                if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) return true;
+                var cur = el;
+                while (cur) {
+                  var aria = ((cur.getAttribute && cur.getAttribute('aria-label')) || '').toLowerCase();
+                  if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) return true;
+                  cur = cur.parentElement;
+                }
+                return false;
+              }
+              function firstPublic(selector) {
+                var list = document.querySelectorAll(selector);
+                for (var i = 0; i < list.length; i++) {
+                  if (!isPrivateEl(list[i])) return list[i];
+                }
+                return null;
+              }
               var text = $quoted;
-              var input = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
+              var input = firstPublic('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
               if (!input) return 'no_input';
               var r = input.getBoundingClientRect();
               if (r.width === 0 || r.height === 0) return 'panel_closed';
@@ -411,7 +841,12 @@ object BbbAutomationScripts {
               }
               input.dispatchEvent(new Event('input', { bubbles: true }));
               input.dispatchEvent(new Event('change', { bubbles: true }));
-              var sendBtn = document.querySelector('button[data-test="sendMessageButton"], button[aria-label*="Send" i], button[aria-label*="ارسال"], form button[type="submit"], button[type="submit"]');
+              var formScope = input.form || input.closest('form') || document;
+              var sendCandidates = formScope.querySelectorAll('button[data-test="sendMessageButton"], button[aria-label*="Send" i], button[aria-label*="ارسال"], button[type="submit"]');
+              var sendBtn = null;
+              for (var j = 0; j < sendCandidates.length; j++) {
+                if (!isPrivateEl(sendCandidates[j])) { sendBtn = sendCandidates[j]; break; }
+              }
               if (sendBtn && !sendBtn.disabled) {
                 sendBtn.click();
                 return 'clicked_send';
@@ -430,11 +865,27 @@ object BbbAutomationScripts {
         val quoted = JSONObject.quote(messageText.trim())
         return """
             (function() {
+              function isPrivateEl(el) {
+                if (!el) return false;
+                if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) return true;
+                var cur = el;
+                while (cur) {
+                  var aria = ((cur.getAttribute && cur.getAttribute('aria-label')) || '').toLowerCase();
+                  if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) return true;
+                  cur = cur.parentElement;
+                }
+                return false;
+              }
               var target = $quoted;
-              var input = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
+              var inputs = document.querySelectorAll('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
+              var input = null;
+              for (var k = 0; k < inputs.length; k++) {
+                if (!isPrivateEl(inputs[k])) { input = inputs[k]; break; }
+              }
               var inputVal = input ? (input.value || '').trim() : '';
               var msgs = Array.from(document.querySelectorAll('[data-test="chatUserMessageText"], [data-test="msgItem"], .chat-message, [class*="messageText"]'));
               for (var i = msgs.length - 1; i >= 0; i--) {
+                if (isPrivateEl(msgs[i])) continue;
                 var txt = (msgs[i].innerText || msgs[i].textContent || '').trim();
                 if (txt && txt.includes(target)) return 'verified_in_list';
               }

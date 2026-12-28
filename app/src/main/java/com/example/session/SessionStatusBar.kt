@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,9 +21,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -61,7 +66,10 @@ fun SessionHeader(
     progress: SessionUiProgress,
     showAudioRetry: Boolean,
     onRetryAudio: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    showRoomActions: Boolean = false,
+    onOpenChat: () -> Unit = {},
+    onFitSlide: () -> Unit = {}
 ) {
     Surface(
         color = MaterialTheme.colorScheme.primary,
@@ -156,22 +164,69 @@ fun SessionHeader(
                 }
             }
 
-            if (showAudioRetry) {
-                OutlinedButton(
-                    onClick = onRetryAudio,
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier.testTag("session_retry_audio_button")
+            if (showAudioRetry || showRoomActions) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("تلاش مجدد صوت")
+                    if (showRoomActions) {
+                        OutlinedButton(
+                            onClick = onOpenChat,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("open_bbb_chat_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                contentDescription = "باز کردن چت کلاس",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("چت")
+                        }
+                        OutlinedButton(
+                            onClick = onFitSlide,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("fit_bbb_slide_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FitScreen,
+                                contentDescription = "تنظیم اسلاید با صفحه",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("تنظیم اسلاید")
+                        }
+                    }
+                    if (showAudioRetry) {
+                        OutlinedButton(
+                            onClick = onRetryAudio,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("session_retry_audio_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("تلاش مجدد صوت")
+                        }
+                    }
                 }
             }
         }
@@ -433,12 +488,25 @@ fun SessionErrorOverlay(
 
 @Composable
 fun SessionCompletedOverlay(
-    reasonText: String
+    reasonText: String,
+    titleText: String = "کلاس به پایان رسید",
+    subtitleText: String = "در حال بستن صفحه جلسه...",
+    onRetry: (() -> Unit)? = null
 ) {
+    val accentColor = if (onRetry != null) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        SuccessGreen
+    }
+    val backdropColor = if (onRetry != null) {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    } else {
+        SuccessContainer.copy(alpha = 0.45f)
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(SuccessContainer.copy(alpha = 0.45f))
+            .background(backdropColor)
             .padding(24.dp)
             .testTag("session_completed_overlay"),
         contentAlignment = Alignment.Center
@@ -457,16 +525,16 @@ fun SessionCompletedOverlay(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "پایان کلاس",
-                    tint = SuccessGreen,
+                    imageVector = if (onRetry != null) Icons.Filled.Info else Icons.Filled.CheckCircle,
+                    contentDescription = titleText,
+                    tint = accentColor,
                     modifier = Modifier.size(48.dp)
                 )
                 Text(
-                    text = "کلاس به پایان رسید",
+                    text = titleText,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = SuccessGreen,
+                    color = accentColor,
                     textAlign = TextAlign.Center
                 )
                 if (reasonText.isNotBlank()) {
@@ -477,12 +545,29 @@ fun SessionCompletedOverlay(
                         textAlign = TextAlign.Center
                     )
                 }
-                Text(
-                    text = "در حال بستن صفحه جلسه...",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
+                if (subtitleText.isNotBlank()) {
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                if (onRetry != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("session_retry_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("تلاش مجدد")
+                    }
+                }
             }
         }
     }

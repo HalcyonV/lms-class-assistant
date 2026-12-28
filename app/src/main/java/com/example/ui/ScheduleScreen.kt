@@ -34,11 +34,14 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +61,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,7 +101,7 @@ fun ScheduleScreen(
     sessions: List<ClassSession>,
     settings: AppSettings,
     schedulerSnapshot: SchedulerSnapshot,
-    hasCredentials: Boolean,
+    hasActiveSession: Boolean,
     maskedUsername: String?,
     syncState: SyncBannerState,
     onLoginClick: () -> Unit,
@@ -146,12 +150,19 @@ fun ScheduleScreen(
         !schedulerSnapshot.batteryUnrestricted ||
         !schedulerSnapshot.fullScreenIntentGranted
 
+    val hasActiveWakeTest = wakeTestSnapshot.status == WakeTestStatus.SCHEDULED ||
+        wakeTestSnapshot.status == WakeTestStatus.FIRED
+    var toolsExpanded by remember { mutableStateOf(hasActiveWakeTest) }
+    LaunchedEffect(hasActiveWakeTest) {
+        if (hasActiveWakeTest) toolsExpanded = true
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .testTag("schedule_screen_list"),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
             HeroNextStepCard(
@@ -159,7 +170,7 @@ fun ScheduleScreen(
                 nextClass = nextClass,
                 nextAlarm = nextClass?.let { schedulerSnapshot.entries[it.id] },
                 autoJoinEnabled = settings.autoJoinEnabled,
-                hasCredentials = hasCredentials,
+                hasActiveSession = hasActiveSession,
                 maskedUsername = maskedUsername,
                 isSyncing = syncState is SyncBannerState.Syncing,
                 onRefreshClick = onRefreshClick,
@@ -181,7 +192,7 @@ fun ScheduleScreen(
         }
 
         // Before login: keep the home screen ultra-simple with just the single LMS login hero card
-        if (!hasCredentials) {
+        if (!hasActiveSession) {
             item { Spacer(modifier = Modifier.height(8.dp)) }
             return@LazyColumn
         }
@@ -235,73 +246,7 @@ fun ScheduleScreen(
             }
         }
 
-        // After login: clear interactive mode switcher + official testroom button
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = onToggleOperationMode,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                    modifier = Modifier.testTag("home_mode_toggle_button")
-                ) {
-                    Icon(
-                        imageVector = if (settings.autoJoinEnabled) Icons.Filled.Alarm else Icons.Filled.AlarmOff,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (settings.autoJoinEnabled) "حالت: خودکار" else "حالت: دستی")
-                    Spacer(Modifier.width(4.dp))
-                    Icon(
-                        imageVector = Icons.Filled.SwapHoriz,
-                        contentDescription = "تغییر حالت",
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onOpenTestRoomClick,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.testTag("open_real_testroom_button")
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("جلسه تست LMS")
-                }
-            }
-        }
-
-        // Dedicated 2-minute exact-alarm wake-up test card (same pipeline as real classes)
-        item {
-            WakeUpTestCard(
-                snapshot = wakeTestSnapshot,
-                fullScreenIntentGranted = schedulerSnapshot.fullScreenIntentGranted,
-                exactAlarmGranted = schedulerSnapshot.exactAlarmGranted,
-                onOpenFullScreenIntent = onOpenFullScreenIntentSettings,
-                onOpenExactAlarm = onOpenExactAlarmSettings,
-                onSchedule = onScheduleWakeUpTest,
-                onCancel = onCancelWakeUpTest,
-                onViewLogs = onViewLogsClick
-            )
-        }
-
-        // Show missing permissions warning ONLY when logged in with actual scheduled classes in FULL_AUTO mode
-        if (visibleSessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
-            item {
-                MissingPermissionsCard(
-                    snapshot = schedulerSnapshot,
-                    onRequestNotifications = onRequestNotificationPermission,
-                    onOpenExactAlarm = onOpenExactAlarmSettings,
-                    onOpenBattery = onOpenBatterySettings,
-                    onOpenFullScreenIntent = onOpenFullScreenIntentSettings
-                )
-            }
-        }
-
-        // Section header
+        // Section header — shown immediately after live classes with zero clutter above the schedule
         item {
             Row(
                 modifier = Modifier
@@ -422,6 +367,135 @@ fun ScheduleScreen(
             }
         }
 
+        // Show missing permissions warning ONLY when logged in with actual scheduled classes in FULL_AUTO mode
+        if (visibleSessions.isNotEmpty() && hasMissingPermission && settings.operationMode == OperationMode.FULL_AUTO) {
+            item {
+                MissingPermissionsCard(
+                    snapshot = schedulerSnapshot,
+                    onRequestNotifications = onRequestNotificationPermission,
+                    onOpenExactAlarm = onOpenExactAlarmSettings,
+                    onOpenBattery = onOpenBatterySettings,
+                    onOpenFullScreenIntent = onOpenFullScreenIntentSettings
+                )
+            }
+        }
+
+        // Collapsible secondary tools & wake-up test keeps the home schedule clean and focused
+        item {
+            Surface(
+                onClick = { toolsExpanded = !toolsExpanded },
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                tonalElevation = 1.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .testTag("home_tools_toggle")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "ابزارها و تست اتصال",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (settings.autoJoinEnabled) {
+                                    "حالت: خودکار • تست جلسه و بیدار شدن"
+                                } else {
+                                    "حالت: دستی • تست جلسه و بیدار شدن"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (toolsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (toolsExpanded) "بستن ابزارها" else "باز کردن ابزارها",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        item {
+            AnimatedVisibility(visible = toolsExpanded) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onToggleOperationMode,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("home_mode_toggle_button")
+                        ) {
+                            Icon(
+                                imageVector = if (settings.autoJoinEnabled) Icons.Filled.Alarm else Icons.Filled.AlarmOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (settings.autoJoinEnabled) "حالت: خودکار" else "حالت: دستی")
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Filled.SwapHoriz,
+                                contentDescription = "تغییر حالت",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenTestRoomClick,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("open_real_testroom_button")
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("جلسه تست LMS")
+                        }
+                    }
+
+                    WakeUpTestCard(
+                        snapshot = wakeTestSnapshot,
+                        fullScreenIntentGranted = schedulerSnapshot.fullScreenIntentGranted,
+                        exactAlarmGranted = schedulerSnapshot.exactAlarmGranted,
+                        onOpenFullScreenIntent = onOpenFullScreenIntentSettings,
+                        onOpenExactAlarm = onOpenExactAlarmSettings,
+                        onSchedule = onScheduleWakeUpTest,
+                        onCancel = onCancelWakeUpTest,
+                        onViewLogs = onViewLogsClick
+                    )
+                }
+            }
+        }
+
         item { Spacer(modifier = Modifier.height(8.dp)) }
     }
 }
@@ -432,7 +506,7 @@ private fun HeroNextStepCard(
     nextClass: ClassSession?,
     nextAlarm: ScheduledAlarmEntry?,
     autoJoinEnabled: Boolean,
-    hasCredentials: Boolean,
+    hasActiveSession: Boolean,
     maskedUsername: String?,
     isSyncing: Boolean,
     onRefreshClick: () -> Unit,
@@ -476,41 +550,69 @@ private fun HeroNextStepCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "دستیار کلاس LMS",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        // Clean RTL date + explicit LTR clock pill so bidi never scrambles
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White,
+                            border = BorderStroke(
+                                1.5.dp,
+                                MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.6f)
+                            ),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("nimkat_header_logo")
                         ) {
-                            Text(
-                                text = PersianTextUtils.formatTehranJalaliDate(nowMillis),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_nimkat_foreground),
+                                contentDescription = "لوگوی نیمکت",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
                             )
-                            Surface(
-                                shape = RoundedCornerShape(99.dp),
-                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "نیمکت",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            // Clean RTL date + explicit LTR clock pill so bidi never scrambles
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                    Text(
-                                        text = PersianTextUtils.formatTehranTime(nowMillis),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                    )
+                                Text(
+                                    text = PersianTextUtils.formatTehranJalaliDate(nowMillis),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(99.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)
+                                ) {
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Text(
+                                            text = PersianTextUtils.formatTehranTime(nowMillis),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (hasCredentials) {
+                    if (hasActiveSession) {
                         FilledTonalButton(
                             onClick = onRefreshClick,
                             enabled = !isSyncing,
@@ -555,7 +657,7 @@ private fun HeroNextStepCard(
                     ) {
                         Icon(
                             imageVector = when {
-                                !hasCredentials -> Icons.Filled.Lock
+                                !hasActiveSession -> Icons.Filled.Lock
                                 nextClass != null -> Icons.Filled.AccessTime
                                 else -> Icons.Filled.CheckCircle
                             },
@@ -565,7 +667,7 @@ private fun HeroNextStepCard(
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             when {
-                                !hasCredentials -> {
+                                !hasActiveSession -> {
                                     Text(
                                         text = "قدم بعدی: ورود به حساب",
                                         style = MaterialTheme.typography.titleSmall,
@@ -616,7 +718,7 @@ private fun HeroNextStepCard(
                             }
                         }
 
-                        if (!hasCredentials) {
+                        if (!hasActiveSession) {
                             FilledTonalButton(
                                 onClick = onLoginClick,
                                 colors = ButtonDefaults.filledTonalButtonColors(
@@ -746,7 +848,7 @@ private fun MissingPermissionsCard(
 }
 
 @Composable
-private fun SyncStatusBanner(
+internal fun SyncStatusBanner(
     state: SyncBannerState,
     onWebViewLoginClick: () -> Unit,
     onViewLogsClick: () -> Unit,
@@ -759,6 +861,7 @@ private fun SyncStatusBanner(
     val message: String
     var showActions = false
     var showViewReport = false
+    var showInteractiveLogin = false
 
     when (state) {
         is SyncBannerState.Idle -> return
@@ -782,6 +885,7 @@ private fun SyncStatusBanner(
             message = state.messageFa
             showActions = true
             showViewReport = state.suggestViewReport
+            showInteractiveLogin = state.suggestInteractiveLogin
         }
     }
 
@@ -826,7 +930,7 @@ private fun SyncStatusBanner(
                         ) {
                             Text("مشاهده گزارش")
                         }
-                    } else {
+                    } else if (showInteractiveLogin) {
                         Button(
                             onClick = onWebViewLoginClick,
                             modifier = Modifier.testTag("banner_webview_login_button")
@@ -1073,6 +1177,12 @@ fun ClassSessionCard(
                             "تقریبی ${PersianTextUtils.formatTehranTime(alarmEntry.triggerAtMillis)}",
                             Icons.Filled.WarningAmber
                         )
+                        isLiveNow -> Quad(
+                            SuccessContainer,
+                            SuccessGreen,
+                            "آماده ورود",
+                            Icons.Filled.CheckCircle
+                        )
                         else -> Quad(
                             MaterialTheme.colorScheme.secondaryContainer,
                             MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1140,16 +1250,21 @@ fun ClassSessionCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
-                        checked = session.autoJoinEnabled,
+                        checked = autoJoinEnabled && session.autoJoinEnabled,
                         enabled = autoJoinEnabled,
                         onCheckedChange = { checked -> onToggleAutoJoin(checked) },
                         modifier = Modifier.testTag("auto_join_checkbox_${session.id}")
                     )
                     Text(
-                        text = if (autoJoinEnabled) "ورود خودکار" else "ورود خودکار (در تنظیمات خاموش است)",
+                        text = when {
+                            !autoJoinEnabled -> "ورود خودکار (در تنظیمات خاموش است — فقط دستی)"
+                            !session.autoJoinEnabled -> "ورود خودکار برای این کلاس خاموش است"
+                            isLiveNow -> "ورود خودکار فعال • آماده ورود"
+                            else -> "ورود خودکار فعال"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
-                        color = if (autoJoinEnabled) {
+                        color = if (autoJoinEnabled && session.autoJoinEnabled) {
                             MaterialTheme.colorScheme.onSurface
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant

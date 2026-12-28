@@ -178,7 +178,7 @@ class LmsCalendarParser(
     )
 
     private fun parseStrictUiLmsCalendar(doc: Document): UiParseOutcome {
-        val body = doc.body() ?: return UiParseOutcome(emptyList(), CalendarParseDiagnostics())
+        val body = doc.body()
         val sessionsByHex = LinkedHashMap<String, ClassSession>()
         var currentDay: SimpleDateYmd? = null
         var currentDayLabel = ""
@@ -193,9 +193,21 @@ class LmsCalendarParser(
         var firstRejectedSample = ""
         val seenEmptyElements = HashSet<Element>()
 
-        fun recordRejectedSample(raw: String) {
+        fun recordRejectedSample(href: String, text: String) {
             if (firstRejectedSample.isBlank()) {
-                val cleaned = sanitizeRejectedSample(raw)
+                val cleanHref = href.trim()
+                val cleanText = text.trim()
+                val combined = buildString {
+                    if (cleanHref.isNotEmpty()) {
+                        append("href=")
+                        append(cleanHref)
+                        if (cleanText.isNotEmpty()) {
+                            append(" | ")
+                        }
+                    }
+                    append(cleanText)
+                }
+                val cleaned = sanitizeRejectedSample(combined)
                 if (cleaned.isNotBlank()) {
                     firstRejectedSample = cleaned
                 }
@@ -295,7 +307,7 @@ class LmsCalendarParser(
             if (!validHref) {
                 if (looksLikeSessionJoinHref || textMatch != null) {
                     rejectedInvalidHrefCount++
-                    recordRejectedSample(linkText.ifBlank { candidateHref })
+                    recordRejectedSample(candidateHref, linkText)
                 }
                 continue
             }
@@ -309,14 +321,14 @@ class LmsCalendarParser(
             // --- Condition 2: text MUST strictly match «<course>-جلسه N » شروع از ساعت HH:MM در کلاس ... ---
             if (textMatch == null || isMenuNoiseText(linkText)) {
                 rejectedInvalidTextCount++
-                recordRejectedSample(linkText)
+                recordRejectedSample(safeUrl, linkText)
                 continue
             }
 
             val title = cleanSpaces(textMatch.groupValues[1])
             if (title.isBlank() || isMenuNoiseText(title)) {
                 rejectedInvalidTextCount++
-                recordRejectedSample(linkText)
+                recordRejectedSample(safeUrl, linkText)
                 continue
             }
 
@@ -324,7 +336,7 @@ class LmsCalendarParser(
             val startMinute = textMatch.groupValues[3].toIntOrNull()
             if (startHour == null || startMinute == null || startHour !in 0..23 || startMinute !in 0..59) {
                 rejectedInvalidTextCount++
-                recordRejectedSample(linkText)
+                recordRejectedSample(safeUrl, linkText)
                 continue
             }
 
@@ -332,7 +344,7 @@ class LmsCalendarParser(
             val resolvedDate = currentDay
             if (resolvedDate == null) {
                 rejectedNoDayHeaderCount++
-                recordRejectedSample(linkText)
+                recordRejectedSample(safeUrl, linkText)
                 continue
             }
             val dateLabel = currentDayLabel.ifBlank {
@@ -381,7 +393,7 @@ class LmsCalendarParser(
                     cleanSpaces(a.text()).length >= 4
             }
             if (nonEmptyCandidate != null) {
-                recordRejectedSample(nonEmptyCandidate.text())
+                recordRejectedSample(nonEmptyCandidate.attr("href"), nonEmptyCandidate.text())
             }
         }
 
@@ -431,7 +443,7 @@ class LmsCalendarParser(
             .replace(Regex("[0-9a-fA-F]{16,}"), "<hex>")
             .replace(Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"), "<email>")
             .replace(Regex("\\d{7,}"), "***")
-            .take(90)
+            .take(160)
             .trim()
     }
 

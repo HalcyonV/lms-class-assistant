@@ -38,7 +38,9 @@ data class ActiveSessionState(
     val greetingSent: Boolean = false,
     val closingSent: Boolean = false,
     val isManualMode: Boolean = false,
-    val isLateJoin: Boolean = false
+    val isLateJoin: Boolean = false,
+    val sourceDateLabel: String = "",
+    val userDisplayName: String = ""
 )
 
 /**
@@ -89,6 +91,9 @@ class ClassAssistantService : Service() {
                 val isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
                 val isLateJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false) &&
                     classId != ClassScheduler.WAKE_TEST_CLASS_ID
+                val sourceDateLabel = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
+                val userDisplayName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME).orEmpty()
+                val triggeredByAutoJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, false)
 
                 val newState = ActiveSessionState(
                     isRunning = true,
@@ -99,7 +104,9 @@ class ClassAssistantService : Service() {
                     endTimeMillis = endTime,
                     statusText = if (isManualMode) "حالت دستی • پیام خودکار و فقط شنونده" else "در حال پیوستن به کلاس (فقط شنونده)",
                     isManualMode = isManualMode,
-                    isLateJoin = isLateJoin
+                    isLateJoin = isLateJoin,
+                    sourceDateLabel = sourceDateLabel,
+                    userDisplayName = userDisplayName
                 )
                 _activeState.value = newState
 
@@ -148,7 +155,10 @@ class ClassAssistantService : Service() {
                         endTimeMillis = endTime,
                         isManualMode = isManualMode,
                         messageText = "زمان کلاس فرا رسیده است؛ برای ورود دستی لمس کنید.",
-                        isLateJoin = isLateJoin
+                        isLateJoin = isLateJoin,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = triggeredByAutoJoin
                     )
                     stopSelf()
                     return START_NOT_STICKY
@@ -177,10 +187,13 @@ class ClassAssistantService : Service() {
                     startTimeMillis = startTime,
                     endTimeMillis = endTime,
                     isManualMode = isManualMode,
-                    isLateJoin = isLateJoin
+                    isLateJoin = isLateJoin,
+                    sourceDateLabel = sourceDateLabel,
+                    userDisplayName = userDisplayName,
+                    triggeredByAutoJoin = triggeredByAutoJoin
                 )
                 val fullScreenAllowed = ClassScheduler.canUseFullScreenIntent(this)
-                if (!isManualMode) {
+                if (triggeredByAutoJoin && !isManualMode) {
                     postFullScreenAlarmNotification(
                         context = this,
                         classId = classId,
@@ -190,7 +203,10 @@ class ClassAssistantService : Service() {
                         endTimeMillis = endTime,
                         isManualMode = false,
                         messageText = "زمان کلاس فرا رسید — ورود خودکار در حال انجام است.",
-                        isLateJoin = isLateJoin
+                        isLateJoin = isLateJoin,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = true
                     )
                 }
                 val directLaunched = try {
@@ -228,7 +244,9 @@ class ClassAssistantService : Service() {
                             endTimeMillis = endTime,
                             isManualMode = true,
                             messageText = "کلاس شروع شد — برای باز کردن صفحه جلسه لمس کنید.",
-                            isLateJoin = isLateJoin
+                            isLateJoin = isLateJoin,
+                            sourceDateLabel = sourceDateLabel,
+                            userDisplayName = userDisplayName
                         )
                     }
                     false
@@ -252,6 +270,7 @@ class ClassAssistantService : Service() {
     private fun stopSessionGracefully() {
         val current = _activeState.value
         _activeState.value = ActiveSessionState(isRunning = false)
+        cancelAlarmAlert(this)
         _stopSignal.value = System.currentTimeMillis()
 
         serviceScope.launch {
@@ -267,12 +286,7 @@ class ClassAssistantService : Service() {
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -291,12 +305,7 @@ class ClassAssistantService : Service() {
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -315,7 +324,9 @@ class ClassAssistantService : Service() {
             startTimeMillis = state.startTimeMillis,
             endTimeMillis = state.endTimeMillis,
             isManualMode = state.isManualMode,
-            isLateJoin = state.isLateJoin
+            isLateJoin = state.isLateJoin,
+            sourceDateLabel = state.sourceDateLabel,
+            userDisplayName = state.userDisplayName
         )
         val openPending = PendingIntent.getActivity(
             this,
@@ -379,7 +390,10 @@ class ClassAssistantService : Service() {
             startTimeMillis: Long,
             endTimeMillis: Long,
             isManualMode: Boolean,
-            isLateJoin: Boolean = false
+            isLateJoin: Boolean = false,
+            sourceDateLabel: String = "",
+            userDisplayName: String = "",
+            triggeredByAutoJoin: Boolean = false
         ): Intent = Intent(context, SessionActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
@@ -389,6 +403,9 @@ class ClassAssistantService : Service() {
             putExtra(ClassScheduler.EXTRA_END_TIME, endTimeMillis)
             putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
             putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
+            putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
+            putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
+            putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
         }
 
         fun ensureNotificationChannel(context: Context) {
@@ -435,7 +452,10 @@ class ClassAssistantService : Service() {
             endTimeMillis: Long,
             isManualMode: Boolean,
             messageText: String,
-            isLateJoin: Boolean = false
+            isLateJoin: Boolean = false,
+            sourceDateLabel: String = "",
+            userDisplayName: String = "",
+            triggeredByAutoJoin: Boolean = false
         ): Notification {
             ensureNotificationChannel(context)
             val openIntent = buildSessionOpenIntent(
@@ -446,7 +466,10 @@ class ClassAssistantService : Service() {
                 startTimeMillis = startTimeMillis,
                 endTimeMillis = endTimeMillis,
                 isManualMode = isManualMode,
-                isLateJoin = isLateJoin
+                isLateJoin = isLateJoin,
+                sourceDateLabel = sourceDateLabel,
+                userDisplayName = userDisplayName,
+                triggeredByAutoJoin = triggeredByAutoJoin
             )
             val openPending = PendingIntent.getActivity(
                 context,
@@ -478,7 +501,10 @@ class ClassAssistantService : Service() {
             endTimeMillis: Long,
             isManualMode: Boolean,
             messageText: String,
-            isLateJoin: Boolean = false
+            isLateJoin: Boolean = false,
+            sourceDateLabel: String = "",
+            userDisplayName: String = "",
+            triggeredByAutoJoin: Boolean = false
         ) {
             runCatching {
                 val notification = buildFullScreenAlarmNotification(
@@ -490,7 +516,10 @@ class ClassAssistantService : Service() {
                     endTimeMillis = endTimeMillis,
                     isManualMode = isManualMode,
                     messageText = messageText,
-                    isLateJoin = isLateJoin
+                    isLateJoin = isLateJoin,
+                    sourceDateLabel = sourceDateLabel,
+                    userDisplayName = userDisplayName,
+                    triggeredByAutoJoin = triggeredByAutoJoin
                 )
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(ALERT_NOTIFICATION_ID, notification)
@@ -510,7 +539,10 @@ class ClassAssistantService : Service() {
             endTimeMillis: Long,
             isManualMode: Boolean,
             messageText: String,
-            isLateJoin: Boolean = false
+            isLateJoin: Boolean = false,
+            sourceDateLabel: String = "",
+            userDisplayName: String = "",
+            triggeredByAutoJoin: Boolean = false
         ) {
             postFullScreenAlarmNotification(
                 context = context,
@@ -521,7 +553,10 @@ class ClassAssistantService : Service() {
                 endTimeMillis = endTimeMillis,
                 isManualMode = isManualMode,
                 messageText = messageText,
-                isLateJoin = isLateJoin
+                isLateJoin = isLateJoin,
+                sourceDateLabel = sourceDateLabel,
+                userDisplayName = userDisplayName,
+                triggeredByAutoJoin = triggeredByAutoJoin
             )
         }
 

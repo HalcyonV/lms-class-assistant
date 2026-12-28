@@ -95,8 +95,8 @@ enum class OperationMode(val labelFa: String, val descriptionFa: String) {
 
 object QuickCommentsDefaults {
     val DEFAULT_COMMENTS: List<String> = listOf(
-        MessageTriggerEngine.GREETING_MESSAGE,
-        MessageTriggerEngine.CLOSING_MESSAGE,
+        "سلام استاد وقتتون بخیر",
+        "خسته نباشید استاد",
         "ممنون استاد",
         "صدا و تصویر واضح است",
         "صدا قطع و وصل می‌شود"
@@ -129,7 +129,9 @@ data class AppSettings(
     val parserConfig: CalendarParserConfig = CalendarParserConfig(),
     val quickComments: List<String> = QuickCommentsDefaults.DEFAULT_COMMENTS,
     val confirmBeforeQuickComment: Boolean = true,
-    val lastSyncMillis: Long = 0L
+    val lastSyncMillis: Long = 0L,
+    val greetingSettings: GreetingSettings = GreetingSettings(),
+    val farewellSettings: FarewellSettings = FarewellSettings()
 )
 
 data class CalendarParserConfig(
@@ -183,7 +185,7 @@ data class DiagnosticSnapshot(
     val errorDetail: String = ""
 ) {
     fun buildCopyableText(): String = buildString {
-        appendLine("گزارش تشخیصی دستیار کلاس LMS")
+        appendLine("گزارش تشخیصی نیمکت")
         if (timestampMillis > 0L) {
             appendLine("زمان: ${PersianTextUtils.formatTehranDateTime(timestampMillis)}")
         }

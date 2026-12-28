@@ -325,7 +325,7 @@ class LmsNodeRoomsParser(
     )
 
     private fun parseDocument(doc: Document): ParseOutcome {
-        val body = doc.body() ?: return ParseOutcome(emptyList(), emptyList(), NodeRoomsParseDiagnostics())
+        val body = doc.body()
 
         val regularByKey = LinkedHashMap<String, NodeRoomSession>()
         val supplementaryByKey = LinkedHashMap<String, NodeRoomSession>()

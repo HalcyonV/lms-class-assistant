@@ -12,6 +12,7 @@ object OngoingSessionPolicy {
     const val DEFAULT_UNKNOWN_DURATION_MILLIS: Long = 3 * 60 * 60_000L
     const val LATE_JOIN_THRESHOLD_MILLIS: Long = 10 * 60_000L
     const val END_SAFETY_MARGIN_MILLIS: Long = LATE_JOIN_THRESHOLD_MILLIS
+    const val AUTO_JOIN_EARLY_WINDOW_MILLIS: Long = 30 * 60_000L
 
     /**
      * Returns the explicit end time when known, otherwise `startTimeMillis + 3h`.
@@ -226,13 +227,18 @@ object OngoingSessionPolicy {
         if (!globalAutoJoinEnabled) return null
         return getLiveSessionsSorted(sessions, nowMillis)
             .firstOrNull { session ->
+                val notTooEarly = session.startTimeMillis <= 0L ||
+                    session.startTimeMillis - nowMillis <= AUTO_JOIN_EARLY_WINDOW_MILLIS
                 session.autoJoinEnabled &&
                     hasValidLiveJoinLink(session) &&
+                    notTooEarly &&
                     session.userStatus != UserAttendanceStatus.ACTIVE_LISTENING &&
                     session.userStatus != UserAttendanceStatus.JOINING &&
                     session.userStatus != UserAttendanceStatus.LEFT_BY_USER &&
+                    session.userStatus != UserAttendanceStatus.ERROR &&
                     session.status != SessionStatus.ACTIVE_LISTENING &&
                     session.status != SessionStatus.JOINING &&
+                    session.status != SessionStatus.ERROR &&
                     session.id !in alreadyAutoJoinedIds
             }
     }

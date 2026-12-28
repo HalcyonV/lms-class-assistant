@@ -1,11 +1,9 @@
 <resources>
-    <string name="app_name">دستیار کلاس LMS</string>
+    <string name="app_name">نیمکت</string>
     <string name="notification_channel_name">سرویس حضور در کلاس</string>
     <string name="notification_channel_desc">اعلان فعال برای زمان‌بندی و حضور فقط‌شنونده در کلاس‌های آنلاین LMS</string>
     <string name="notification_stop_action">توقف</string>
     <string name="notification_open_action">باز کردن جلسه</string>
-    <string name="notification_default_title">دستیار کلاس LMS فعال است</string>
+    <string name="notification_default_title">نیمکت فعال است</string>
     <string name="notification_default_text">آماده برای ورود خودکار (فقط شنونده)</string>
-    <string name="service_reminder_channel_name">یادآور شروع کلاس</string>
-    <string name="service_reminder_channel_desc">اعلان‌های شروع، پایان و هشدارهای اتصال به کلاس</string>
 </resources>

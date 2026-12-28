@@ -26,7 +26,7 @@ class ExampleRobolectricTest {
     @Test
     fun `app name matches Persian title`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("دستیار کلاس LMS", context.getString(R.string.app_name))
+        assertEquals("نیمکت", context.getString(R.string.app_name))
     }
 
     @Test

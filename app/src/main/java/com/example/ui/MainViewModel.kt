@@ -2,8 +2,8 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
-import android.net.Uri
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
@@ -15,25 +15,35 @@ import com.example.domain.AppUpdatePolicy
 import com.example.domain.BedtimeReadinessEvaluator
 import com.example.domain.BedtimeReadinessReport
 import com.example.domain.CalendarParserConfig
+import com.example.domain.ChatMessageMode
 import com.example.domain.ClassSession
 import com.example.domain.DiagnosticSnapshot
+import com.example.domain.FarewellSettings
 import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
 import com.example.domain.OperationMode
 import com.example.domain.SchedulerSnapshot
+import com.example.domain.TwoSourceMergeResult
 import com.example.domain.UpdateBannerKind
 import com.example.network.AppUpdateCheckResult
+import com.example.network.LmsSessionClient
 import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
 import com.example.scheduler.WakeTestSnapshot
 import com.example.service.ClassAssistantService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed class SyncBannerState {
     data object Idle : SyncBannerState()
@@ -72,6 +82,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _maskedUsername = MutableStateFlow(container.credentialVault.maskedUsername())
     val maskedUsername: StateFlow<String?> = _maskedUsername.asStateFlow()
+
+    val hasActiveSession: StateFlow<Boolean> = combine(
+        _hasCredentials,
+        container.loginCheckState,
+        liveSessions
+    ) { hasCreds, loginState, sessions ->
+        computeHasActiveSession(hasCreds, loginState, sessions.isNotEmpty())
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        computeHasActiveSession(
+            _hasCredentials.value,
+            container.loginCheckState.value,
+            liveSessions.value.isNotEmpty()
+        )
+    )
+
+    val displayUserName: StateFlow<String?> = combine(
+        _maskedUsername,
+        container.userDisplayName
+    ) { masked, detected ->
+        detected?.takeIf { it.isNotBlank() } ?: masked?.takeIf { it.isNotBlank() }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        container.userDisplayName.value?.takeIf { it.isNotBlank() }
+            ?: _maskedUsername.value?.takeIf { it.isNotBlank() }
+    )
+
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private var refreshJob: Job? = null
+    internal var serverClockSyncer: suspend () -> Boolean = {
+        container.lmsClient.syncServerClockFromServer()
+    }
 
     private val _syncState = MutableStateFlow<SyncBannerState>(SyncBannerState.Idle)
     val syncState: StateFlow<SyncBannerState> = _syncState.asStateFlow()
@@ -122,7 +166,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createDownloadIntent(rawUrl: String): Intent {
         val safeUrl = AppUpdatePolicy.resolveSafeDownloadUrl(rawUrl)
-        return Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+        return Intent(Intent.ACTION_VIEW, safeUrl.toUri()).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
     }
@@ -150,7 +194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val nowExact = ClassScheduler.canScheduleExactAlarms(app)
             if (currentSettings.autoJoinEnabled && nowExact && !prevExact) {
                 val sessions = container.repository.getLiveSessions()
-                ClassScheduler.scheduleAllUpcoming(app, sessions, autoJoinEnabled = true)
+                ClassScheduler.scheduleAllUpcoming(app, sessions, autoJoinEnabled = true, serverClock = container.lmsClient.serverClock)
             } else {
                 ClassScheduler.refreshSnapshot(app, currentSettings.autoJoinEnabled)
             }
@@ -204,46 +248,248 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         useWebViewCookiesFirst: Boolean = true,
         syncingMessageFa: String = "در حال دریافت برنامه..."
     ) {
-        viewModelScope.launch {
+        if (refreshJob?.isActive == true || _syncState.value is SyncBannerState.Syncing) return
+        refreshJob = viewModelScope.launch {
             _syncState.value = SyncBannerState.Syncing(syncingMessageFa)
             val creds = container.credentialVault.load()
             val currentSettings = container.settingsStore.getCurrent()
 
-            val result = container.lmsClient.fetchAndParseCalendar(
+            val result = container.lmsClient.fetchAndParseMergedSchedule(
                 username = creds?.username,
                 password = creds?.password,
                 parserConfig = currentSettings.parserConfig,
                 extraBbbHost = currentSettings.extraBbbHost,
                 useWebViewCookiesFirst = useWebViewCookiesFirst
             )
-            handleSyncResult(result, currentSettings.autoJoinEnabled)
+            handleMergedSyncResult(result, currentSettings.autoJoinEnabled)
+        }
+    }
+
+    internal suspend fun handleMergedSyncResult(
+        result: TwoSourceMergeResult,
+        autoJoinEnabled: Boolean
+    ) {
+        when (result) {
+            is TwoSourceMergeResult.CompleteSuccess -> {
+                container.recordLoginVerification(LmsLoginCheckState.VERIFIED)
+                if (!result.userDisplayName.isNullOrBlank()) {
+                    container.recordUserDisplayName(result.userDisplayName)
+                }
+                container.repository.saveSyncedSessions(result.sessions)
+                container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                val persistedSessions = container.repository.getLiveSessions()
+                val summary = ClassScheduler.scheduleAllUpcoming(app, persistedSessions, autoJoinEnabled, serverClock = container.lmsClient.serverClock)
+                val ongoingStarted = container.maybeAutoJoinOngoingSession(persistedSessions, autoJoinEnabled)
+                refreshBedtimeReadiness()
+
+                val msg = buildString {
+                    append("${result.sessions.size} کلاس دریافت و ادغام شد.")
+                    if (!autoJoinEnabled) {
+                        append(" ورود خودکار غیرفعال است.")
+                    } else if (summary.exactCount > 0) {
+                        append(" ${summary.exactCount} آلارم دقیق تنظیم شد.")
+                    }
+                    if (summary.inexactCount > 0) {
+                        append(" ${summary.inexactCount} آلارم تقریبی است (مجوز آلارم دقیق را فعال کنید).")
+                    }
+                    if (ongoingStarted != null) {
+                        append(" ورود فوری به «${ongoingStarted.title}» آغاز شد.")
+                    }
+                }
+                _syncState.value = SyncBannerState.Success(msg)
+                val userNote = result.userDisplayName?.let { " | کاربر: $it" }.orEmpty()
+                container.recordDiagnostic(
+                    DiagnosticSnapshot(
+                        timestampMillis = System.currentTimeMillis(),
+                        stageFa = "همگام‌سازی دو منبع (تقویم + noderooms)",
+                        loginResultFa = "نشست فعال",
+                        userDisplayName = result.userDisplayName.orEmpty(),
+                        extractedCount = result.sessions.size,
+                        entryUrls = result.sessions.map { it.joinUrl }
+                    )
+                )
+                container.repository.log(
+                    LogCategory.SCHEDULE,
+                    "$msg (تقویم: ${result.diagnostics.todayCount}، noderooms: ${result.diagnostics.nodeRoomsCount}$userNote)"
+                )
+            }
+            is TwoSourceMergeResult.PartialFailure -> {
+                // Keep cached sessions and lastSyncMillis completely untouched on any PartialFailure
+                val kind = LmsSessionClient.classifyPartialFailure(result)
+                val details = result.diagnosticSummary.ifBlank { null }
+                val errorDetail = listOf(result.reasonFa, result.diagnosticSummary)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" | ")
+                val diagSuffix = if (result.diagnosticSummary.isNotBlank()) " | ${result.diagnosticSummary}" else ""
+
+                when (kind) {
+                    LmsSessionClient.PartialFailureKind.SSL -> {
+                        container.recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای گواهی امنیتی (SSL)",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        _syncState.value = SyncBannerState.Error(
+                            stepFa = result.failedSourceFa,
+                            messageFa = result.reasonFa,
+                            details = details,
+                            suggestInteractiveLogin = false,
+                            suggestViewReport = true
+                        )
+                        container.repository.log(
+                            LogCategory.ERROR,
+                            LmsSessionClient.formatNetworkErrorLog(
+                                stepFa = result.failedSourceFa,
+                                messageFa = result.reasonFa,
+                                isSslError = true
+                            ) + diagSuffix
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.SESSION_EXPIRED,
+                    LmsSessionClient.PartialFailureKind.AUTH -> {
+                        container.recordLoginVerification(LmsLoginCheckState.FAILED)
+                        refreshBedtimeReadiness()
+                        val loginLabel = if (result.isSessionExpired) "نیاز به ورود دستی" else "ناموفق"
+                        container.recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = loginLabel,
+                                errorDetail = errorDetail
+                            )
+                        )
+                        _syncState.value = SyncBannerState.Error(
+                            stepFa = result.failedSourceFa,
+                            messageFa = result.reasonFa,
+                            details = details,
+                            suggestInteractiveLogin = true,
+                            suggestViewReport = false
+                        )
+                        container.repository.log(
+                            LogCategory.AUTH,
+                            "خطا در مرحله «${result.failedSourceFa}»: ${result.reasonFa}$diagSuffix"
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.TRANSIENT_NETWORK -> {
+                        container.recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای شبکه موقت",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        _syncState.value = SyncBannerState.Error(
+                            stepFa = result.failedSourceFa,
+                            messageFa = result.reasonFa,
+                            details = details,
+                            suggestInteractiveLogin = false,
+                            suggestViewReport = true
+                        )
+                        container.repository.log(
+                            LogCategory.ERROR,
+                            LmsSessionClient.formatNetworkErrorLog(
+                                stepFa = result.failedSourceFa,
+                                messageFa = result.reasonFa,
+                                isSslError = false
+                            ) + diagSuffix
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.PARSE_OR_PARTIAL -> {
+                        container.recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای دریافت/پارس جزئی",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        _syncState.value = SyncBannerState.Error(
+                            stepFa = result.failedSourceFa,
+                            messageFa = result.reasonFa,
+                            details = details,
+                            suggestInteractiveLogin = false,
+                            suggestViewReport = true
+                        )
+                        container.repository.log(
+                            LogCategory.ERROR,
+                            "خطای جزئی در مرحله «${result.failedSourceFa}»: ${result.reasonFa}$diagSuffix"
+                        )
+                    }
+                }
+            }
         }
     }
 
     fun parseCapturedWebViewCalendar(html: String) {
-        viewModelScope.launch {
+        saveCapturedWebViewCalendarAsync(html)
+    }
+
+    internal fun saveCapturedWebViewCalendarAsync(html: String): Job {
+        return viewModelScope.launch {
             _syncState.value = SyncBannerState.Syncing()
-            val currentSettings = container.settingsStore.getCurrent()
-            val result = container.lmsClient.parseCalendarHtmlDirectly(
-                html = html,
-                parserConfig = currentSettings.parserConfig,
-                extraBbbHost = currentSettings.extraBbbHost
-            )
-            if (result is LmsSyncResult.Success) {
-                _showWebViewLogin.value = false
+            val currentSettings = withContext(ioDispatcher) {
+                container.settingsStore.getCurrent()
             }
-            handleSyncResult(result, currentSettings.autoJoinEnabled)
+            val result = withContext(ioDispatcher) {
+                container.lmsClient.withSessionLock {
+                    val parsed = container.lmsClient.parseCalendarHtmlDirectly(
+                        html = html,
+                        parserConfig = currentSettings.parserConfig,
+                        extraBbbHost = currentSettings.extraBbbHost
+                    )
+                    if (parsed is LmsSyncResult.Success) {
+                        // Save verified session state, user name, and classes BEFORE releasing lock or closing dialog
+                        container.recordLoginVerification(LmsLoginCheckState.VERIFIED)
+                        if (!parsed.loggedInUserName.isNullOrBlank()) {
+                            container.recordUserDisplayName(parsed.loggedInUserName)
+                        }
+                        container.repository.saveSyncedSessions(parsed.sessions)
+                        container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                    }
+                    parsed
+                }
+            }
+            if (result is LmsSyncResult.Success) {
+                // Close login dialog ONLY after session & parsed classes have been persisted under lock on IO
+                _showWebViewLogin.value = false
+                // Sync server clock after WebView login completes (off the main thread, outside session lock)
+                withContext(ioDispatcher) {
+                    try {
+                        serverClockSyncer()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Safe fallback to existing/device clock
+                    }
+                }
+                handleSyncResult(result, currentSettings.autoJoinEnabled, alreadyPersisted = true)
+            } else {
+                handleSyncResult(result, currentSettings.autoJoinEnabled, alreadyPersisted = false)
+            }
         }
     }
 
-    private suspend fun handleSyncResult(result: LmsSyncResult, autoJoinEnabled: Boolean) {
+    private suspend fun handleSyncResult(
+        result: LmsSyncResult,
+        autoJoinEnabled: Boolean,
+        alreadyPersisted: Boolean = false
+    ) {
         when (result) {
             is LmsSyncResult.Success -> {
-                container.recordLoginVerification(LmsLoginCheckState.VERIFIED)
-                container.repository.saveSyncedSessions(result.sessions)
-                container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                if (!alreadyPersisted) {
+                    container.recordLoginVerification(LmsLoginCheckState.VERIFIED)
+                    if (!result.loggedInUserName.isNullOrBlank()) {
+                        container.recordUserDisplayName(result.loggedInUserName)
+                    }
+                    container.repository.saveSyncedSessions(result.sessions)
+                    container.settingsStore.setLastSyncMillis(System.currentTimeMillis())
+                }
                 val persistedSessions = container.repository.getLiveSessions()
-                val summary = ClassScheduler.scheduleAllUpcoming(app, persistedSessions, autoJoinEnabled)
+                val summary = ClassScheduler.scheduleAllUpcoming(app, persistedSessions, autoJoinEnabled, serverClock = container.lmsClient.serverClock)
                 val ongoingStarted = container.maybeAutoJoinOngoingSession(persistedSessions, autoJoinEnabled)
                 refreshBedtimeReadiness()
 
@@ -251,18 +497,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (result.sessions.isEmpty()) {
                         append("ورود موفق بود؛ هیچ کلاس آنلاینی در روزهای نمایش‌داده‌شده تقویم یافت نشد")
                         if (result.emptyDaysFound > 0) {
-                            append(" (${result.emptyDaysFound} روز بدون رخداد)")
+                            append(" (${com.example.domain.PersianTextUtils.toPersianDigits(result.emptyDaysFound.toString())} روز بدون رخداد)")
                         }
                         append(".")
                     } else {
-                        append("${result.sessions.size} کلاس دریافت شد.")
+                        append("${com.example.domain.PersianTextUtils.toPersianDigits(result.sessions.size.toString())} کلاس دریافت شد.")
                         if (!autoJoinEnabled) {
                             append(" ورود خودکار غیرفعال است.")
                         } else if (summary.exactCount > 0) {
-                            append(" ${summary.exactCount} آلارم دقیق تنظیم شد.")
+                            append(" ${com.example.domain.PersianTextUtils.toPersianDigits(summary.exactCount.toString())} آلارم دقیق تنظیم شد.")
                         }
                         if (summary.inexactCount > 0) {
-                            append(" ${summary.inexactCount} آلارم تقریبی است (مجوز آلارم دقیق را فعال کنید).")
+                            append(" ${com.example.domain.PersianTextUtils.toPersianDigits(summary.inexactCount.toString())} آلارم تقریبی است (مجوز آلارم دقیق را فعال کنید).")
                         }
                         if (ongoingStarted != null) {
                             append(" ورود فوری به «${ongoingStarted.title}» آغاز شد.")
@@ -344,11 +590,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             is LmsSyncResult.NetworkError -> {
+                val loginLabel = if (result.isSslError) "خطای گواهی امنیتی (SSL)" else "خطای شبکه"
                 container.recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
                         stageFa = result.stepFa,
-                        loginResultFa = "خطای شبکه",
+                        loginResultFa = loginLabel,
                         errorDetail = listOf(result.messageFa, result.diagnosticSummary).filter { it.isNotBlank() }.joinToString(" | ")
                     )
                 )
@@ -356,12 +603,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     stepFa = result.stepFa,
                     messageFa = result.messageFa,
                     details = result.diagnosticSummary.ifBlank { null },
-                    suggestInteractiveLogin = true
+                    suggestInteractiveLogin = !result.isSslError,
+                    suggestViewReport = result.isSslError
                 )
                 container.repository.log(
                     LogCategory.ERROR,
-                    "خطای شبکه در مرحله «${result.stepFa}»: ${result.messageFa}" +
-                        if (result.diagnosticSummary.isNotBlank()) " | ${result.diagnosticSummary}" else ""
+                    com.example.network.LmsSessionClient.formatNetworkErrorLog(
+                        stepFa = result.stepFa,
+                        messageFa = result.messageFa,
+                        isSslError = result.isSslError
+                    ) + if (result.diagnosticSummary.isNotBlank()) " | ${result.diagnosticSummary}" else ""
                 )
             }
             is LmsSyncResult.ParseError -> {
@@ -409,11 +660,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val currentSettings = container.settingsStore.getCurrent()
             val sessions = container.repository.getLiveSessions()
-            val summary = ClassScheduler.scheduleAllUpcoming(app, sessions, currentSettings.autoJoinEnabled)
+            val summary = ClassScheduler.scheduleAllUpcoming(app, sessions, currentSettings.autoJoinEnabled, serverClock = container.lmsClient.serverClock)
             val msg = if (!currentSettings.autoJoinEnabled) {
                 "ورود خودکار غیرفعال است؛ ابتدا آن را در تنظیمات روشن کنید."
             } else {
-                "زمان‌بندی به‌روزرسانی شد: ${summary.exactCount} آلارم دقیق، ${summary.inexactCount} آلارم تقریبی."
+                "زمان‌بندی به‌روزرسانی شد: ${com.example.domain.PersianTextUtils.toPersianDigits(summary.exactCount.toString())} آلارم دقیق، ${com.example.domain.PersianTextUtils.toPersianDigits(summary.inexactCount.toString())} آلارم تقریبی."
             }
             _syncState.value = SyncBannerState.Success(msg)
             container.repository.log(LogCategory.SCHEDULE, msg)
@@ -473,6 +724,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         putExtra(ClassScheduler.EXTRA_END_TIME, target.endTimeMillis)
                         putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManual)
                         putExtra(ClassScheduler.EXTRA_LATE_JOIN, check.isLateJoin)
+                        putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, target.sourceDateLabel)
+                        putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, container.userDisplayName.value.orEmpty())
+                        putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, false)
                     }
                     try {
                         ContextCompat.startForegroundService(app, intent)
@@ -499,19 +753,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSessionAutoJoin(session: ClassSession, enabled: Boolean) {
         viewModelScope.launch {
-            container.repository.setSessionAutoJoin(session.id, enabled)
-            val currentSettings = container.settingsStore.getCurrent()
-            val sessions = container.repository.getLiveSessions()
-            ClassScheduler.scheduleAllUpcoming(app, sessions, currentSettings.autoJoinEnabled)
-            container.repository.log(
-                LogCategory.SCHEDULE,
-                if (enabled) {
+            try {
+                container.repository.setSessionAutoJoin(session.id, enabled)
+                val currentSettings = container.settingsStore.getCurrent()
+                val sessions = container.repository.getLiveSessions()
+                ClassScheduler.scheduleAllUpcoming(app, sessions, currentSettings.autoJoinEnabled, serverClock = container.lmsClient.serverClock)
+                val msg = if (enabled) {
                     "ورود خودکار برای «${session.title}» فعال شد."
                 } else {
                     "ورود خودکار برای «${session.title}» غیرفعال شد."
-                },
-                classTitle = session.title
-            )
+                }
+                _syncState.value = SyncBannerState.Success(msg)
+                container.repository.log(
+                    LogCategory.SCHEDULE,
+                    msg,
+                    classTitle = session.title
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val errorMsg = "تغییر وضعیت ورود خودکار برای «${session.title}» ذخیره نشد."
+                _syncState.value = SyncBannerState.Error(
+                    stepFa = "تغییر ورود خودکار",
+                    messageFa = errorMsg,
+                    details = e.message?.takeIf { it.isNotBlank() },
+                    suggestInteractiveLogin = false,
+                    suggestViewReport = true
+                )
+                container.repository.log(
+                    LogCategory.ERROR,
+                    "$errorMsg${e.message?.let { " | $it" }.orEmpty()}",
+                    classTitle = session.title
+                )
+            }
         }
     }
 
@@ -566,7 +840,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.settingsStore.setOperationMode(mode)
             val sessions = container.repository.getLiveSessions()
             val autoJoin = (mode == OperationMode.FULL_AUTO)
-            val summary = ClassScheduler.scheduleAllUpcoming(app, sessions, autoJoin)
+            val summary = ClassScheduler.scheduleAllUpcoming(app, sessions, autoJoin, serverClock = container.lmsClient.serverClock)
             container.repository.log(
                 LogCategory.SYSTEM,
                 if (autoJoin) {
@@ -588,6 +862,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.repository.log(
                 LogCategory.SYSTEM,
                 if (enabled) "ارسال پیام‌های «سلام استاد وقتتون بخیر» و «خسته نباشید استاد» فعال شد." else "ارسال پیام‌های خودکار غیرفعال شد."
+            )
+        }
+    }
+
+    fun setGreetingMode(mode: ChatMessageMode) {
+        viewModelScope.launch {
+            container.settingsStore.setGreetingMode(mode)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "حالت پیام سلام روی «${mode.labelFa}» تنظیم شد."
+            )
+        }
+    }
+
+    fun setGreetingMessageText(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            container.settingsStore.setGreetingMessageText(cleaned)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "متن پیام سلام ذخیره شد."
+            )
+        }
+    }
+
+    fun setGreetingAutoWindowMinutes(minutes: Int) {
+        val snapped = com.example.domain.GreetingSettings.snapAutoWindowMinutes(minutes)
+        viewModelScope.launch {
+            container.settingsStore.setGreetingAutoWindowMinutes(snapped)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "بازه ارسال خودکار سلام روی ${com.example.domain.PersianTextUtils.toPersianDigits(snapped.toString())} دقیقه اول کلاس تنظیم شد."
+            )
+        }
+    }
+
+    fun setGreetingLateMode(mode: ChatMessageMode) {
+        val safeLateMode = if (mode == ChatMessageMode.OFF) ChatMessageMode.OFF else ChatMessageMode.CONFIRM
+        val label = if (safeLateMode == ChatMessageMode.OFF) "ارسال نشود" else "با تأیید"
+        viewModelScope.launch {
+            container.settingsStore.setGreetingLateMode(safeLateMode)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "رفتار پیام سلام پس از بازه خودکار روی «$label» تنظیم شد."
+            )
+        }
+    }
+
+    fun resetGreetingSettings() {
+        val defaults = com.example.domain.GreetingSettings()
+        viewModelScope.launch {
+            container.settingsStore.setGreetingSettings(defaults)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "تنظیمات پیام سلام به پیش‌فرض بازگشت."
+            )
+        }
+    }
+
+    fun setFarewellMode(mode: ChatMessageMode) {
+        viewModelScope.launch {
+            container.settingsStore.setFarewellMode(mode)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "حالت پیام خداحافظی روی «${mode.labelFa}» تنظیم شد."
+            )
+        }
+    }
+
+    fun setFarewellSettings(settings: FarewellSettings) {
+        viewModelScope.launch {
+            container.settingsStore.setFarewellSettings(settings)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "تنظیمات پیام خداحافظی ذخیره شد (${com.example.domain.PersianTextUtils.toPersianDigits(settings.sanitizedRequiredDistinctSenders.toString())} نفر در ${com.example.domain.PersianTextUtils.toPersianDigits(settings.sanitizedWindowSeconds.toString())} ثانیه)."
+            )
+        }
+    }
+
+    fun resetFarewellSettings() {
+        val defaults = FarewellSettings()
+        viewModelScope.launch {
+            container.settingsStore.setFarewellSettings(defaults)
+            container.repository.log(
+                LogCategory.SYSTEM,
+                "تنظیمات پیام خداحافظی به پیش‌فرض بازگشت."
             )
         }
     }
@@ -660,16 +1021,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.credentialVault.clear()
             container.lmsClient.clearSessionCookiesSafely()
             container.repository.clearAllSessions()
+            container.repository.clearMessageFlags()
             container.clearDiagnostic()
+            container.lmsClient.serverClock.resetToDeviceClock()
+            container.settingsStore.clearServerClockOffset()
             container.settingsStore.resetLastSync()
             _hasCredentials.value = false
             _maskedUsername.value = null
+            _showLoginDialog.value = false
+            _showWebViewLogin.value = false
             _syncState.value = SyncBannerState.Idle
             refreshBedtimeReadiness()
             container.repository.log(
                 LogCategory.AUTH,
-                "خروج انجام شد؛ اطلاعات ورود رمزنگاری‌شده، کوکی‌ها، کلاس‌های ذخیره‌شده و زمان‌بندی‌ها پاک شدند."
+                "خروج انجام شد؛ اطلاعات ورود رمزنگاری‌شده، کوکی‌ها، کلاس‌های ذخیره‌شده، نام کاربر، آفست ساعت سرور و زمان‌بندی‌ها پاک شدند."
             )
         }
+    }
+
+    companion object {
+        fun computeHasActiveSession(
+            hasCredentials: Boolean,
+            loginCheckState: LmsLoginCheckState,
+            hasLiveSessions: Boolean
+        ): Boolean = hasCredentials ||
+            loginCheckState == LmsLoginCheckState.VERIFIED ||
+            hasLiveSessions
     }
 }

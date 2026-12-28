@@ -102,7 +102,7 @@ class LiveCardUiStage2Test {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***123",
                         syncState = SyncBannerState.Idle,
                         serverClock = ServerClock(deviceClock = { now }),
@@ -179,7 +179,7 @@ class LiveCardUiStage2Test {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***123",
                         syncState = SyncBannerState.Idle,
                         serverClock = ServerClock(deviceClock = { now }),
@@ -271,7 +271,7 @@ class LiveCardUiStage2Test {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***123",
                         syncState = SyncBannerState.Idle,
                         serverClock = serverAheadClock,

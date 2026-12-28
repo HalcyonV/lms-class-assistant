@@ -19,6 +19,8 @@ import com.example.domain.LmsCalendarParser
 import com.example.domain.LogCategory
 import com.example.domain.NodeRoomSessionState
 import com.example.domain.OngoingSessionPolicy
+import com.example.domain.SessionMessageFlagKey
+import com.example.domain.SessionMessageFlags
 import com.example.domain.SessionStatus
 import com.example.domain.TwoSourceMergeResult
 import com.example.domain.UserAttendanceStatus
@@ -103,6 +105,25 @@ data class ActivityLogEntity(
     )
 }
 
+@Entity(tableName = "session_message_flags")
+data class SessionMessageFlagEntity(
+    @PrimaryKey val flagKey: String,
+    val classKey: String,
+    val dateKey: String,
+    val greetingSent: Boolean = false,
+    val farewellSent: Boolean = false,
+    val updatedAtMillis: Long = 0L
+) {
+    fun toDomain() = SessionMessageFlags(
+        flagKey = flagKey,
+        classKey = classKey,
+        dateKey = dateKey,
+        greetingSent = greetingSent,
+        farewellSent = farewellSent,
+        updatedAtMillis = updatedAtMillis
+    )
+}
+
 @Dao
 interface ClassSessionDao {
     @Query("SELECT * FROM class_sessions WHERE isDryRun = 0 ORDER BY startTimeMillis ASC")
@@ -144,6 +165,9 @@ interface ClassSessionDao {
     @Query("UPDATE class_sessions SET autoJoinEnabled = :enabled WHERE id = :id")
     suspend fun updateAutoJoinEnabled(id: String, enabled: Boolean)
 
+    @Query("DELETE FROM class_sessions WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM class_sessions WHERE isDryRun = 0")
     suspend fun clearLiveSessions()
 
@@ -163,14 +187,33 @@ interface ActivityLogDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface SessionMessageFlagDao {
+    @Query("SELECT * FROM session_message_flags WHERE flagKey = :flagKey LIMIT 1")
+    fun observeByKey(flagKey: String): Flow<SessionMessageFlagEntity?>
+
+    @Query("SELECT * FROM session_message_flags WHERE flagKey = :flagKey LIMIT 1")
+    suspend fun getByKey(flagKey: String): SessionMessageFlagEntity?
+
+    @Query("SELECT * FROM session_message_flags")
+    suspend fun getAll(): List<SessionMessageFlagEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SessionMessageFlagEntity)
+
+    @Query("DELETE FROM session_message_flags")
+    suspend fun clearAll()
+}
+
 @Database(
-    entities = [ClassSessionEntity::class, ActivityLogEntity::class],
-    version = 5,
+    entities = [ClassSessionEntity::class, ActivityLogEntity::class, SessionMessageFlagEntity::class],
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun classSessionDao(): ClassSessionDao
     abstract fun activityLogDao(): ActivityLogDao
+    abstract fun sessionMessageFlagDao(): SessionMessageFlagDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -198,6 +241,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS session_message_flags (
+                        flagKey TEXT NOT NULL PRIMARY KEY,
+                        classKey TEXT NOT NULL,
+                        dateKey TEXT NOT NULL,
+                        greetingSent INTEGER NOT NULL DEFAULT 0,
+                        farewellSent INTEGER NOT NULL DEFAULT 0,
+                        updatedAtMillis INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -207,7 +267,8 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lms_assistant.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .build().also { INSTANCE = it }
             }
         }
     }
@@ -247,70 +308,137 @@ class LocalRepository(private val db: AppDatabase) {
      * Server status ([ClassSession.serverStatus]) is stored separately and never overwrites local status.
      */
     suspend fun saveSyncedSessions(fresh: List<ClassSession>) {
-        val existingList = db.classSessionDao().getLiveSessions()
-        val existingMap = existingList.associateBy { it.id }
-        val existingByHex = LinkedHashMap<String, ClassSessionEntity>()
-        for (item in existingList) {
-            val hex = LmsCalendarParser.extractNormalizedSessionHex(item.joinUrl) ?: continue
-            val prev = existingByHex[hex]
-            if (prev == null || (LmsCalendarParser.isJoinFastUrl(item.joinUrl) && !LmsCalendarParser.isJoinFastUrl(prev.joinUrl))) {
-                existingByHex[hex] = item
-            }
-        }
-
-        // Deduplicate incoming sessions by normalized hex (preferring latest joinfast verbatim href)
-        val normalizedFresh = LinkedHashMap<String, ClassSession>()
-        for (session in fresh) {
-            val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
-            val key = hex ?: session.id
-            val prev = normalizedFresh[key]
-            if (prev == null || LmsCalendarParser.isJoinFastUrl(session.joinUrl)) {
-                normalizedFresh[key] = session
-            }
-        }
-
-        val merged = normalizedFresh.values.map { session ->
-            val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
-            val existing = existingMap[session.id] ?: hex?.let { existingByHex[it] }
-            val kept = if (existing != null) {
-                val existingLocalStatus = runCatching { SessionStatus.valueOf(existing.status) }
-                    .getOrDefault(session.status)
-                val existingUserStatus = runCatching { UserAttendanceStatus.valueOf(existing.userStatus) }
-                    .getOrDefault(session.userStatus)
-                // Sticky non-instructor COMPLETED/CANCELLED MUST NOT block a fresh LIVE_NOW sync
-                val resolvedLocalStatus = if (
-                    session.serverStatus == NodeRoomSessionState.LIVE_NOW &&
-                    !existing.endedByInstructor &&
-                    (existingLocalStatus == SessionStatus.COMPLETED || existingLocalStatus == SessionStatus.CANCELLED)
-                ) {
-                    SessionStatus.SCHEDULED
-                } else {
-                    existingLocalStatus
-                }
-                val stableIdFromHex = hex?.let { LmsCalendarParser.stableSessionIdFromHex(it) }
-                val resolvedId = if (stableIdFromHex != null && existing.id == stableIdFromHex) {
-                    existing.id
-                } else {
-                    session.id
-                }
-                session.copy(
-                    id = resolvedId,
-                    greetingSent = existing.greetingSent,
-                    closingSent = existing.closingSent,
-                    autoJoinEnabled = existing.autoJoinEnabled,
-                    status = resolvedLocalStatus,
-                    serverStatus = session.serverStatus,
-                    userStatus = existingUserStatus,
-                    endedByInstructor = existing.endedByInstructor,
-                    isSupplementary = session.isSupplementary || existing.isSupplementary
-                )
-            } else {
-                session
-            }
-            ClassSessionEntity.fromDomain(kept)
-        }
         db.withTransaction {
-            db.classSessionDao().clearLiveSessions()
+            val existingList = db.classSessionDao().getLiveSessions()
+            val existingMap = existingList.associateBy { it.id }
+            val existingByHex = LinkedHashMap<String, ClassSessionEntity>()
+            for (item in existingList) {
+                val hex = LmsCalendarParser.extractNormalizedSessionHex(item.joinUrl) ?: continue
+                val prev = existingByHex[hex]
+                if (prev == null || (LmsCalendarParser.isJoinFastUrl(item.joinUrl) && !LmsCalendarParser.isJoinFastUrl(prev.joinUrl))) {
+                    existingByHex[hex] = item
+                }
+            }
+
+            // Deduplicate incoming sessions by normalized hex (preferring latest joinfast verbatim href
+            // while preserving valid start/end times)
+            val normalizedFresh = LinkedHashMap<String, ClassSession>()
+            for (session in fresh) {
+                val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
+                val key = hex ?: session.id
+                val prev = normalizedFresh[key]
+                if (prev == null) {
+                    normalizedFresh[key] = session
+                } else {
+                    val incomingFast = LmsCalendarParser.isJoinFastUrl(session.joinUrl)
+                    val prevFast = LmsCalendarParser.isJoinFastUrl(prev.joinUrl)
+                    val preferred = if (incomingFast || !prevFast) session else prev
+                    val fallback = if (preferred === session) prev else session
+                    val resolvedStart = if (preferred.startTimeMillis > 0L) {
+                        preferred.startTimeMillis
+                    } else {
+                        fallback.startTimeMillis
+                    }
+                    val resolvedEnd = when {
+                        preferred.endTimeMillis > 0L && (resolvedStart <= 0L || preferred.endTimeMillis > resolvedStart) ->
+                            preferred.endTimeMillis
+                        fallback.endTimeMillis > 0L && (resolvedStart <= 0L || fallback.endTimeMillis > resolvedStart) ->
+                            fallback.endTimeMillis
+                        else -> 0L
+                    }
+                    val resolvedJoinUrl = when {
+                        incomingFast -> session.joinUrl
+                        prevFast -> prev.joinUrl
+                        else -> preferred.joinUrl.ifBlank { fallback.joinUrl }
+                    }
+                    normalizedFresh[key] = preferred.copy(
+                        startTimeMillis = resolvedStart,
+                        endTimeMillis = resolvedEnd,
+                        joinUrl = resolvedJoinUrl
+                    )
+                }
+            }
+
+            val durableFlagsByKey = db.sessionMessageFlagDao().getAll().associateBy { it.flagKey }
+
+            val merged = normalizedFresh.values.map { session ->
+                val hex = LmsCalendarParser.extractNormalizedSessionHex(session.joinUrl)
+                val existing = existingMap[session.id] ?: hex?.let { existingByHex[it] }
+                val durableKey = SessionMessageFlagKey.buildKey(session)
+                val durable = durableFlagsByKey[durableKey]
+                val kept = if (existing != null) {
+                    val existingLocalStatus = runCatching { SessionStatus.valueOf(existing.status) }
+                        .getOrDefault(session.status)
+                    val existingUserStatus = runCatching { UserAttendanceStatus.valueOf(existing.userStatus) }
+                        .getOrDefault(session.userStatus)
+                    // Sticky non-instructor COMPLETED/CANCELLED MUST NOT block a fresh LIVE_NOW sync
+                    val resolvedLocalStatus = if (
+                        session.serverStatus == NodeRoomSessionState.LIVE_NOW &&
+                        !existing.endedByInstructor &&
+                        (existingLocalStatus == SessionStatus.COMPLETED || existingLocalStatus == SessionStatus.CANCELLED)
+                    ) {
+                        SessionStatus.SCHEDULED
+                    } else {
+                        existingLocalStatus
+                    }
+                    val stableIdFromHex = hex?.let { LmsCalendarParser.stableSessionIdFromHex(it) }
+                    val resolvedId = if (stableIdFromHex != null && existing.id == stableIdFromHex) {
+                        existing.id
+                    } else {
+                        session.id
+                    }
+                    val resolvedJoinUrl = if (
+                        LmsCalendarParser.isJoinFastUrl(existing.joinUrl) &&
+                        !LmsCalendarParser.isJoinFastUrl(session.joinUrl)
+                    ) {
+                        existing.joinUrl
+                    } else {
+                        session.joinUrl
+                    }
+                    val resolvedStart = if (session.startTimeMillis > 0L) {
+                        session.startTimeMillis
+                    } else {
+                        existing.startTimeMillis
+                    }
+                    val resolvedEnd = when {
+                        session.endTimeMillis > 0L && (resolvedStart <= 0L || session.endTimeMillis > resolvedStart) ->
+                            session.endTimeMillis
+                        existing.endTimeMillis > 0L && (resolvedStart <= 0L || existing.endTimeMillis > resolvedStart) ->
+                            existing.endTimeMillis
+                        else -> 0L
+                    }
+                    session.copy(
+                        id = resolvedId,
+                        startTimeMillis = resolvedStart,
+                        endTimeMillis = resolvedEnd,
+                        joinUrl = resolvedJoinUrl,
+                        greetingSent = existing.greetingSent || (durable?.greetingSent == true),
+                        closingSent = existing.closingSent || (durable?.farewellSent == true),
+                        autoJoinEnabled = existing.autoJoinEnabled,
+                        status = resolvedLocalStatus,
+                        serverStatus = session.serverStatus,
+                        userStatus = existingUserStatus,
+                        endedByInstructor = existing.endedByInstructor,
+                        isSupplementary = session.isSupplementary || existing.isSupplementary
+                    )
+                } else if (durable != null) {
+                    session.copy(
+                        greetingSent = session.greetingSent || durable.greetingSent,
+                        closingSent = session.closingSent || durable.farewellSent
+                    )
+                } else {
+                    session
+                }
+                ClassSessionEntity.fromDomain(kept)
+            }
+
+            val mergedIds = merged.mapTo(HashSet()) { it.id }
+            val staleIds = existingList.map { it.id }.filterNot { it in mergedIds }
+            if (staleIds.isNotEmpty()) {
+                staleIds.chunked(500).forEach { chunk ->
+                    db.classSessionDao().deleteByIds(chunk)
+                }
+            }
             if (merged.isNotEmpty()) {
                 db.classSessionDao().upsertAll(merged)
             }
@@ -337,12 +465,92 @@ class LocalRepository(private val db: AppDatabase) {
         db.classSessionDao().updateServerStatus(id, serverStatus.name)
     }
 
+    fun observeSessionMessageFlags(session: ClassSession): Flow<SessionMessageFlags> {
+        val classKey = SessionMessageFlagKey.stableClassKey(session.id, session.joinUrl)
+        val dateKey = SessionMessageFlagKey.resolveDateKey(session.startTimeMillis, session.sourceDateLabel)
+        val flagKey = "$classKey|$dateKey"
+        return db.sessionMessageFlagDao().observeByKey(flagKey).map { entity ->
+            entity?.toDomain() ?: SessionMessageFlags(flagKey = flagKey, classKey = classKey, dateKey = dateKey)
+        }
+    }
+
+    suspend fun getSessionMessageFlags(flagKey: String): SessionMessageFlags? =
+        db.sessionMessageFlagDao().getByKey(flagKey)?.toDomain()
+
+    suspend fun getSessionMessageFlags(session: ClassSession): SessionMessageFlags {
+        val classKey = SessionMessageFlagKey.stableClassKey(session.id, session.joinUrl)
+        val dateKey = SessionMessageFlagKey.resolveDateKey(session.startTimeMillis, session.sourceDateLabel)
+        val flagKey = "$classKey|$dateKey"
+        return db.sessionMessageFlagDao().getByKey(flagKey)?.toDomain()
+            ?: SessionMessageFlags(flagKey = flagKey, classKey = classKey, dateKey = dateKey)
+    }
+
+    suspend fun markGreetingSentDurable(
+        session: ClassSession,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val classKey = SessionMessageFlagKey.stableClassKey(session.id, session.joinUrl)
+        val dateKey = SessionMessageFlagKey.resolveDateKey(session.startTimeMillis, session.sourceDateLabel)
+        val flagKey = "$classKey|$dateKey"
+        db.withTransaction {
+            val existing = db.sessionMessageFlagDao().getByKey(flagKey)
+            db.sessionMessageFlagDao().upsert(
+                SessionMessageFlagEntity(
+                    flagKey = flagKey,
+                    classKey = classKey,
+                    dateKey = dateKey,
+                    greetingSent = true,
+                    farewellSent = existing?.farewellSent ?: false,
+                    updatedAtMillis = nowMillis
+                )
+            )
+            db.classSessionDao().markGreetingSent(session.id)
+        }
+    }
+
+    suspend fun markFarewellSentDurable(
+        session: ClassSession,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val classKey = SessionMessageFlagKey.stableClassKey(session.id, session.joinUrl)
+        val dateKey = SessionMessageFlagKey.resolveDateKey(session.startTimeMillis, session.sourceDateLabel)
+        val flagKey = "$classKey|$dateKey"
+        db.withTransaction {
+            val existing = db.sessionMessageFlagDao().getByKey(flagKey)
+            db.sessionMessageFlagDao().upsert(
+                SessionMessageFlagEntity(
+                    flagKey = flagKey,
+                    classKey = classKey,
+                    dateKey = dateKey,
+                    greetingSent = existing?.greetingSent ?: false,
+                    farewellSent = true,
+                    updatedAtMillis = nowMillis
+                )
+            )
+            db.classSessionDao().markClosingSent(session.id)
+        }
+    }
+
+    suspend fun clearMessageFlags() {
+        db.sessionMessageFlagDao().clearAll()
+    }
+
     suspend fun markGreetingSent(id: String) {
-        db.classSessionDao().markGreetingSent(id)
+        val existing = db.classSessionDao().getById(id)?.toDomain()
+        if (existing != null) {
+            markGreetingSentDurable(existing)
+        } else {
+            db.classSessionDao().markGreetingSent(id)
+        }
     }
 
     suspend fun markClosingSent(id: String) {
-        db.classSessionDao().markClosingSent(id)
+        val existing = db.classSessionDao().getById(id)?.toDomain()
+        if (existing != null) {
+            markFarewellSentDurable(existing)
+        } else {
+            db.classSessionDao().markClosingSent(id)
+        }
     }
 
     suspend fun setSessionAutoJoin(id: String, enabled: Boolean) {
@@ -371,27 +579,26 @@ class LocalRepository(private val db: AppDatabase) {
     }
 
     suspend fun purgeInvalidLiveSessions(serverNowMillis: Long = 0L) {
-        val existing = db.classSessionDao().getLiveSessions()
-        val invalid = existing.filter { entity ->
-            val badUrl = LmsCalendarParser.extractNormalizedSessionHex(entity.joinUrl) == null ||
-                entity.joinUrl.contains("testroom", ignoreCase = true)
-            if (badUrl || entity.endedByInstructor) {
-                true
-            } else if (serverNowMillis > 0L) {
-                val domain = entity.toDomain()
-                val effectiveEnd = OngoingSessionPolicy.effectiveEndTimeMillis(domain)
-                domain.startTimeMillis > 0L && effectiveEnd > 0L &&
-                    serverNowMillis >= effectiveEnd + OngoingSessionPolicy.END_SAFETY_MARGIN_MILLIS
-            } else {
-                false
-            }
-        }
-        if (invalid.isNotEmpty()) {
-            val valid = existing.filterNot { it in invalid }
-            db.withTransaction {
-                db.classSessionDao().clearLiveSessions()
-                if (valid.isNotEmpty()) {
-                    db.classSessionDao().upsertAll(valid)
+        db.withTransaction {
+            val existing = db.classSessionDao().getLiveSessions()
+            val invalidIds = existing.filter { entity ->
+                val badUrl = LmsCalendarParser.extractNormalizedSessionHex(entity.joinUrl) == null ||
+                    entity.joinUrl.contains("testroom", ignoreCase = true)
+                if (badUrl || entity.endedByInstructor) {
+                    true
+                } else if (serverNowMillis > 0L) {
+                    val domain = entity.toDomain()
+                    val effectiveEnd = OngoingSessionPolicy.effectiveEndTimeMillis(domain)
+                    domain.startTimeMillis > 0L && effectiveEnd > 0L &&
+                        serverNowMillis >= effectiveEnd + OngoingSessionPolicy.END_SAFETY_MARGIN_MILLIS
+                } else {
+                    false
+                }
+            }.map { it.id }
+
+            if (invalidIds.isNotEmpty()) {
+                invalidIds.chunked(500).forEach { chunk ->
+                    db.classSessionDao().deleteByIds(chunk)
                 }
             }
         }

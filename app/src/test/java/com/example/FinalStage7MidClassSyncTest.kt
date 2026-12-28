@@ -227,7 +227,7 @@ class FinalStage7MidClassSyncTest {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***789",
                         syncState = SyncBannerState.Success("همگام‌سازی موفق"),
                         onLoginClick = {},

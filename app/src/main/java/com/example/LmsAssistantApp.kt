@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.example.data.AppDatabase
 import com.example.data.KeystoreCredentialVault
 import com.example.data.LocalRepository
@@ -13,9 +14,9 @@ import com.example.domain.DiagnosticSnapshot
 import com.example.domain.LmsLoginCheckState
 import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
+import com.example.domain.TwoSourceMergeResult
 import com.example.network.AppUpdateChecker
 import com.example.network.LmsSessionClient
-import com.example.network.LmsSyncResult
 import com.example.scheduler.ClassScheduler
 import com.example.service.ClassAssistantService
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,11 @@ class AppContainer(private val context: Context) {
     private val _loginVerifiedAtMillis = MutableStateFlow(diagPrefs.getLong("login_verified_at", 0L))
     val loginVerifiedAtMillis: StateFlow<Long> = _loginVerifiedAtMillis.asStateFlow()
 
+    private val _userDisplayName = MutableStateFlow(
+        diagPrefs.getString("user_display_name", null)?.takeIf { it.isNotBlank() }
+    )
+    val userDisplayName: StateFlow<String?> = _userDisplayName.asStateFlow()
+
     private fun loadLoginCheckState(): LmsLoginCheckState {
         val raw = diagPrefs.getString("login_check_state", null)
         return runCatching {
@@ -64,17 +70,25 @@ class AppContainer(private val context: Context) {
 
     fun recordLoginVerification(state: LmsLoginCheckState, verifiedAtMillis: Long = System.currentTimeMillis()) {
         val savedTimestamp = if (state == LmsLoginCheckState.VERIFIED) verifiedAtMillis else 0L
-        diagPrefs.edit()
-            .putString("login_check_state", state.name)
-            .putLong("login_verified_at", savedTimestamp)
-            .apply()
+        diagPrefs.edit {
+            putString("login_check_state", state.name)
+            putLong("login_verified_at", savedTimestamp)
+        }
         _loginCheckState.value = state
         _loginVerifiedAtMillis.value = savedTimestamp
     }
 
+    fun recordUserDisplayName(name: String?) {
+        val cleaned = name?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        diagPrefs.edit {
+            putString("user_display_name", cleaned)
+        }
+        _userDisplayName.value = cleaned
+    }
+
     fun recordDiagnostic(snapshot: DiagnosticSnapshot) {
         val text = snapshot.buildCopyableText()
-        diagPrefs.edit().putString("last_report", text).apply()
+        diagPrefs.edit { putString("last_report", text) }
         _latestDiagnostic.value = text
     }
 
@@ -85,14 +99,16 @@ class AppContainer(private val context: Context) {
         synchronized(autoJoinedOngoingLock) {
             autoJoinedOngoingIds.clear()
         }
-        diagPrefs.edit()
-            .remove("last_report")
-            .remove("login_check_state")
-            .remove("login_verified_at")
-            .apply()
+        diagPrefs.edit {
+            remove("last_report")
+            remove("login_check_state")
+            remove("login_verified_at")
+            remove("user_display_name")
+        }
         _latestDiagnostic.value = null
         _loginCheckState.value = LmsLoginCheckState.UNKNOWN
         _loginVerifiedAtMillis.value = 0L
+        _userDisplayName.value = null
     }
 
     suspend fun maybeAutoJoinOngoingSession(
@@ -133,6 +149,7 @@ class AppContainer(private val context: Context) {
             putExtra(ClassScheduler.EXTRA_END_TIME, candidate.endTimeMillis)
             putExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
             putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLate)
+            putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, true)
         }
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
@@ -162,7 +179,8 @@ class AppContainer(private val context: Context) {
                 endTimeMillis = candidate.endTimeMillis,
                 isManualMode = false,
                 messageText = "کلاس در حال برگزاری است — برای ورود فوری لمس کنید.",
-                isLateJoin = isLate
+                isLateJoin = isLate,
+                triggeredByAutoJoin = true
             )
         }
         candidate
@@ -171,87 +189,132 @@ class AppContainer(private val context: Context) {
     suspend fun syncScheduleSilently(): Boolean {
         val creds = credentialVault.load()
         val settings = settingsStore.getCurrent()
-        val result = lmsClient.fetchAndParseCalendar(
+        val result = lmsClient.fetchAndParseMergedSchedule(
             username = creds?.username,
             password = creds?.password,
             parserConfig = settings.parserConfig,
             extraBbbHost = settings.extraBbbHost
         )
+        return handleSilentSyncResult(result, settings.autoJoinEnabled)
+    }
+
+    internal suspend fun handleSilentSyncResult(
+        result: TwoSourceMergeResult,
+        autoJoinEnabled: Boolean
+    ): Boolean {
         return when (result) {
-            is LmsSyncResult.Success -> {
+            is TwoSourceMergeResult.CompleteSuccess -> {
                 repository.saveSyncedSessions(result.sessions)
                 settingsStore.setLastSyncMillis(System.currentTimeMillis())
                 recordLoginVerification(LmsLoginCheckState.VERIFIED)
+                if (!result.userDisplayName.isNullOrBlank()) {
+                    recordUserDisplayName(result.userDisplayName)
+                }
                 val persistedSessions = repository.getLiveSessions()
-                val summary = ClassScheduler.scheduleAllUpcoming(context, persistedSessions, settings.autoJoinEnabled)
-                val ongoingStarted = maybeAutoJoinOngoingSession(persistedSessions, settings.autoJoinEnabled)
+                val summary = ClassScheduler.scheduleAllUpcoming(
+                    context = context,
+                    sessions = persistedSessions,
+                    autoJoinEnabled = autoJoinEnabled,
+                    enqueueBackupWorker = false,
+                    serverClock = lmsClient.serverClock
+                )
+                val ongoingStarted = maybeAutoJoinOngoingSession(persistedSessions, autoJoinEnabled)
                 recordDiagnostic(
                     DiagnosticSnapshot(
                         timestampMillis = System.currentTimeMillis(),
                         stageFa = "همگام‌سازی پس‌زمینه",
-                        loginResultFa = if (result.loggedInAutomatically) "موفق (خودکار)" else "نشست فعال",
-                        userDisplayName = result.loggedInUserName.orEmpty(),
+                        loginResultFa = "نشست فعال",
+                        userDisplayName = result.userDisplayName.orEmpty(),
                         extractedCount = result.sessions.size,
-                        dayHeadersCount = result.dayHeadersFound,
-                        emptyDaysCount = result.emptyDaysFound,
                         entryUrls = result.sessions.map { it.joinUrl }
                     )
                 )
                 val ongoingNote = ongoingStarted?.let { " | ورود فوری به «${it.title}» آغاز شد." }.orEmpty()
                 repository.log(
                     LogCategory.SCHEDULE,
-                    "${result.sessions.size} کلاس از تقویم LMS دریافت شد (${summary.exactCount} آلارم دقیق، ${summary.inexactCount} تقریبی).$ongoingNote"
+                    "${result.sessions.size} کلاس از همگام‌سازی پس‌زمینه دریافت شد (${summary.exactCount} آلارم دقیق، ${summary.inexactCount} تقریبی).$ongoingNote"
                 )
                 true
             }
-            is LmsSyncResult.AuthError -> {
-                recordLoginVerification(LmsLoginCheckState.FAILED)
-                recordDiagnostic(
-                    DiagnosticSnapshot(
-                        timestampMillis = System.currentTimeMillis(),
-                        stageFa = result.stepFa,
-                        loginResultFa = "ناموفق",
-                        errorDetail = result.messageFa
-                    )
-                )
-                repository.log(LogCategory.AUTH, "مرحله «${result.stepFa}»: ${result.messageFa}")
-                false
-            }
-            is LmsSyncResult.NeedsInteractiveLogin -> {
-                recordLoginVerification(LmsLoginCheckState.FAILED)
-                recordDiagnostic(
-                    DiagnosticSnapshot(
-                        timestampMillis = System.currentTimeMillis(),
-                        stageFa = result.stepFa,
-                        loginResultFa = "نیاز به ورود دستی",
-                        errorDetail = result.messageFa
-                    )
-                )
-                repository.log(LogCategory.AUTH, "مرحله «${result.stepFa}»: ${result.messageFa}")
-                false
-            }
-            is LmsSyncResult.NetworkError -> {
-                recordDiagnostic(
-                    DiagnosticSnapshot(
-                        timestampMillis = System.currentTimeMillis(),
-                        stageFa = result.stepFa,
-                        loginResultFa = "خطای شبکه",
-                        errorDetail = result.messageFa
-                    )
-                )
-                repository.log(LogCategory.ERROR, "مرحله «${result.stepFa}»: ${result.messageFa}")
-                false
-            }
-            is LmsSyncResult.ParseError -> {
-                recordDiagnostic(
-                    DiagnosticSnapshot(
-                        timestampMillis = System.currentTimeMillis(),
-                        stageFa = result.stepFa,
-                        loginResultFa = "انجام شد",
-                        errorDetail = "${result.messageFa} | ${result.diagnosticSummary}"
-                    )
-                )
-                repository.log(LogCategory.ERROR, "مرحله «${result.stepFa}»: ${result.messageFa} | ${result.diagnosticSummary}")
+            is TwoSourceMergeResult.PartialFailure -> {
+                // Always preserve existing cached sessions and lastSyncMillis on PartialFailure
+                val kind = LmsSessionClient.classifyPartialFailure(result)
+                val errorDetail = listOf(result.reasonFa, result.diagnosticSummary)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" | ")
+                val diagSuffix = if (result.diagnosticSummary.isNotBlank()) " | ${result.diagnosticSummary}" else ""
+
+                when (kind) {
+                    LmsSessionClient.PartialFailureKind.SSL -> {
+                        recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای گواهی امنیتی (SSL)",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        repository.log(
+                            LogCategory.ERROR,
+                            "خطای گواهی امنیتی (SSL) در پس‌زمینه؛ کش قبلی حفظ شد. " +
+                                LmsSessionClient.formatNetworkErrorLog(
+                                    stepFa = result.failedSourceFa,
+                                    messageFa = result.reasonFa,
+                                    isSslError = true
+                                ) + diagSuffix
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.SESSION_EXPIRED,
+                    LmsSessionClient.PartialFailureKind.AUTH -> {
+                        recordLoginVerification(LmsLoginCheckState.FAILED)
+                        val loginLabel = if (result.isSessionExpired) "نیاز به ورود دستی" else "ناموفق"
+                        recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = loginLabel,
+                                errorDetail = errorDetail
+                            )
+                        )
+                        repository.log(
+                            LogCategory.AUTH,
+                            "خطای نشست/ورود در پس‌زمینه؛ کش قبلی حفظ شد. مرحله «${result.failedSourceFa}»: ${result.reasonFa}$diagSuffix"
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.TRANSIENT_NETWORK -> {
+                        recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای شبکه موقت",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        repository.log(
+                            LogCategory.ERROR,
+                            "خطای شبکه موقت در پس‌زمینه؛ کش قبلی حفظ شد. " +
+                                LmsSessionClient.formatNetworkErrorLog(
+                                    stepFa = result.failedSourceFa,
+                                    messageFa = result.reasonFa,
+                                    isSslError = false
+                                ) + diagSuffix
+                        )
+                    }
+                    LmsSessionClient.PartialFailureKind.PARSE_OR_PARTIAL -> {
+                        recordDiagnostic(
+                            DiagnosticSnapshot(
+                                timestampMillis = System.currentTimeMillis(),
+                                stageFa = result.failedSourceFa,
+                                loginResultFa = "خطای دریافت/پارس جزئی",
+                                errorDetail = errorDetail
+                            )
+                        )
+                        repository.log(
+                            LogCategory.ERROR,
+                            "خطای جزئی در همگام‌سازی پس‌زمینه؛ کش قبلی حفظ شد. مرحله «${result.failedSourceFa}»: ${result.reasonFa}$diagSuffix"
+                        )
+                    }
+                }
                 false
             }
         }
@@ -287,12 +350,24 @@ class LmsAssistantApp : Application() {
         }
     }
 
-    fun rescheduleFromStorage(onComplete: () -> Unit = {}) {
+    fun rescheduleFromStorage(
+        resetServerClock: Boolean = false,
+        onComplete: () -> Unit = {}
+    ) {
         appScope.launch {
             try {
+                if (resetServerClock) {
+                    container.lmsClient.serverClock.resetToDeviceClock()
+                    container.settingsStore.clearServerClockOffset()
+                }
                 val settings = container.settingsStore.getCurrent()
                 val sessions = container.repository.getLiveSessions()
-                ClassScheduler.scheduleAllUpcoming(this@LmsAssistantApp, sessions, settings.autoJoinEnabled)
+                ClassScheduler.scheduleAllUpcoming(
+                    context = this@LmsAssistantApp,
+                    sessions = sessions,
+                    autoJoinEnabled = settings.autoJoinEnabled,
+                    serverClock = container.lmsClient.serverClock
+                )
             } finally {
                 onComplete()
             }

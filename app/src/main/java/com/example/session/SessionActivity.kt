@@ -3,14 +3,17 @@ package com.example.session
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import androidx.core.net.toUri
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
@@ -29,18 +32,22 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.example.ui.NimkatAlertDialog
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -54,17 +61,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
 import com.example.LmsAssistantApp
+import com.example.domain.ChatMessageMode
+import com.example.domain.ChatTimePolicy
+import com.example.domain.ClassSession
 import com.example.domain.DiagnosticSnapshot
-import com.example.domain.LateGreetingDecision
-import com.example.domain.LateJoinGreetingController
+import com.example.domain.FarewellChatCounter
+import com.example.domain.FarewellSettings
+import com.example.domain.GreetingSettings
 import com.example.domain.LmsUrlPolicy
 import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
-import com.example.domain.MessageDecision
-import com.example.domain.MessageKind
-import com.example.domain.MessageTriggerEngine
+import com.example.domain.PersianTextUtils
 import com.example.domain.QuickCommentsDefaults
 import com.example.domain.SessionStatus
+import com.example.domain.TimeAwareChatAction
 import com.example.domain.UserAttendanceStatus
 import com.example.network.WebViewSessionPrepResult
 import com.example.scheduler.ClassScheduler
@@ -74,9 +84,11 @@ import com.example.ui.theme.UiLmsAssistantTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
@@ -90,11 +102,31 @@ import org.json.JSONTokener
  */
 class SessionActivity : ComponentActivity() {
 
+    private enum class ActiveMessageKind {
+        GREETING,
+        FAREWELL
+    }
+
+    private data class QueuedAutoMessage(
+        val kind: ActiveMessageKind,
+        val text: String,
+        val reason: String,
+        val allowAutoOpenPanel: Boolean
+    )
+
     private var webViewRef: WebView? = null
-    private var triggerEngine: MessageTriggerEngine? = null
+    private var farewellCounter = FarewellChatCounter()
+    private var greetingSentFlag = false
+    private var farewellSentFlag = false
+    private var joinedSessionAtMillis: Long? = null
+    private var lastSentMessageNorm = ""
+    private var lastSentMessageAtMillis = 0L
+
     private var classId: String = ""
     private var classTitle: String = "کلاس آنلاین LMS"
     private var joinUrl: String = ""
+    private var sourceDateLabel: String = ""
+    private var userDisplayName: String = ""
     private var startTimeMillis: Long = 0L
     private var endTimeMillis: Long = 0L
 
@@ -136,12 +168,16 @@ class SessionActivity : ComponentActivity() {
     private var lastGreetingAttemptMillis = 0L
     private var chatSendInFlight = false
     private var chatPanelAutoOpenedOnce = false
-    private val pendingAutoMessages = ArrayDeque<MessageDecision.Send>()
+    private val pendingAutoMessages = ArrayDeque<QueuedAutoMessage>()
     private var sessionDetailsDismissInFlight = false
     private var detectedBbbDom = false
+    private var slideFitOnEntryDone = false
     private var waitingRoomActive = false
     private var waitingSinceMillis = 0L
     private var lastWaitingReloadMillis = 0L
+    private var lastWaitingSessionRenewMillis = 0L
+    private var waitingSessionRenewInFlight = false
+    private var waitingSessionRenewJob: Job? = null
     private var wakeTestAudioDone = false
     private var wakeTestModalClosed = false
     private var wakeTestModalSawNone = false
@@ -150,11 +186,15 @@ class SessionActivity : ComponentActivity() {
     private val classEndDetector = ClassEndDetector()
     private var sessionClosedCleanly = false
     private val completedReasonState = mutableStateOf<String?>(null)
+    private val waitingStoppedState = mutableStateOf(false)
+    private val retryGenerationState = mutableStateOf(0)
     private var confirmBeforeQuickComment = true
     private val quickCommentConfirmController = QuickCommentConfirmController()
     private val pendingQuickConfirmState = mutableStateOf<PendingQuickComment?>(null)
-    private val lateJoinGreetingController = LateJoinGreetingController()
-    private val lateGreetingPromptVisibleState = mutableStateOf(false)
+    private var greetingSettings = GreetingSettings()
+    private var farewellSettings = FarewellSettings()
+    private val chatConfirmController = ChatMessageConfirmController()
+    private val pendingChatConfirmState = mutableStateOf<PendingChatConfirmation?>(null)
 
     private fun isWakeTestSession(): Boolean = classId == ClassScheduler.WAKE_TEST_CLASS_ID
 
@@ -185,8 +225,12 @@ class SessionActivity : ComponentActivity() {
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
         val app = application as LmsAssistantApp
+        sourceDateLabel = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
+        userDisplayName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: app.container.userDisplayName.value.orEmpty()
         isLateJoin = resolveIsLateJoin(intent, startTimeMillis, app.container.lmsClient.serverClock)
-        triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
+        farewellCounter = FarewellChatCounter()
 
         lifecycleScope.launch {
             prepareAndLoadSession(app)
@@ -196,6 +240,8 @@ class SessionActivity : ComponentActivity() {
             app.container.settingsStore.settingsFlow.collect { latest ->
                 quickCommentsState.value = latest.quickComments
                 confirmBeforeQuickComment = latest.confirmBeforeQuickComment
+                greetingSettings = latest.greetingSettings
+                farewellSettings = latest.farewellSettings
                 if (!isWakeTestSession()) {
                     greetingEnabled = latest.greetingEnabled
                     joinAudioEnabled = latest.joinAudioEnabled
@@ -224,6 +270,8 @@ class SessionActivity : ComponentActivity() {
                     val errorText by errorState
                     val errorStep by errorStepState
                     val completedReason by completedReasonState
+                    val isWaitingStopped by waitingStoppedState
+                    val retryGeneration by retryGenerationState
                     val readyToLoad by readyToLoadState
                     val currentUrl by currentUrlState
                     val showAudioRetry by showAudioRetryState
@@ -242,7 +290,7 @@ class SessionActivity : ComponentActivity() {
 
                     // Active room monitor: confirms real BBB entry, listen-only audio, opens mobile chat once for greeting,
                     // checks for stuck blank/dark screen timeout, and monitors end-of-class trigger.
-                    LaunchedEffect(readyToLoad) {
+                    LaunchedEffect(readyToLoad, retryGeneration) {
                         if (!readyToLoad) return@LaunchedEffect
                         while (true) {
                             delay(2_500L)
@@ -253,12 +301,13 @@ class SessionActivity : ComponentActivity() {
                             val onBbbByUrl = isBigBlueButtonUrl(activeUrl)
 
                             val inspection = inspectRoom(wv)
-                            val nowTick = System.currentTimeMillis()
+                            val serverNow = unifiedNowMillis()
+                            val monotonicNow = monotonicNowMillis()
                             when (val endState = classEndDetector.evaluate(
                                 inspection = inspection,
                                 currentUrl = activeUrl,
                                 isNetworkOffline = isNetworkOfflineState.value,
-                                nowMillis = nowTick
+                                nowMillis = monotonicNow
                             )) {
                                 is ClassEndState.Confirmed -> {
                                     completeSessionCleanly(endState.reasonFa)
@@ -275,38 +324,85 @@ class SessionActivity : ComponentActivity() {
                                 ClassEndState.Active -> Unit
                             }
                             if (inspection.isWaitingForClass) {
-                                val waitingLabel = SessionUiProgress.buildWaitingEntryLabel(startTimeMillis)
                                 val enteringWaiting = !waitingRoomActive
                                 waitingRoomActive = true
-                                if (waitingSinceMillis == 0L) waitingSinceMillis = nowTick
-                                if (lastWaitingReloadMillis == 0L) lastWaitingReloadMillis = nowTick
+                                if (waitingSinceMillis == 0L) waitingSinceMillis = monotonicNow
+                                if (lastWaitingReloadMillis == 0L) lastWaitingReloadMillis = monotonicNow
+                                if (lastWaitingSessionRenewMillis == 0L) lastWaitingSessionRenewMillis = monotonicNow
                                 loadStartedMillis = 0L
                                 lastConsoleError = ""
                                 showLoadingOverlayState.value = false
                                 showTopProgressState.value = false
-                                if (progressState.value.entryStatus != SessionStepStatus.PENDING ||
-                                    progressState.value.entryLabel != waitingLabel
+                                val waitedMinutes = ((monotonicNow - waitingSinceMillis).coerceAtLeast(0L) / 60_000L).toInt()
+                                if (SessionStage4Rules.shouldStopWaiting(
+                                        waitingSinceMillis = waitingSinceMillis,
+                                        nowMillis = monotonicNow,
+                                        endTimeMillis = endTimeMillis,
+                                        serverNowMillis = serverNow
+                                    )
                                 ) {
+                                    stopWaitingGracefully(waitedMinutes)
+                                    continue
+                                }
+                                val waitingLabel = SessionStage4Rules.buildWaitingStatusLabel(waitedMinutes)
+                                val labelChanged = progressState.value.entryStatus != SessionStepStatus.PENDING ||
+                                    progressState.value.entryLabel != waitingLabel
+                                if (labelChanged) {
                                     updateEntryStep(SessionStepStatus.PENDING, waitingLabel)
+                                    ClassAssistantService.updateStatus(this@SessionActivity, waitingLabel)
                                 }
                                 if (enteringWaiting) {
-                                    ClassAssistantService.updateStatus(this@SessionActivity, waitingLabel)
                                     logEvent(LogCategory.SESSION, "$waitingLabel — منتظر باز شدن اتاق کلاس (با بررسی خودکار دوره‌ای).")
                                 }
-                                // Keep the server's own 50s auto-refresh intact, with a gentle 65s reload fallback
-                                if (nowTick - lastWaitingReloadMillis >= 65_000L &&
-                                    LmsUrlPolicy.isAllowedSessionUrl(joinUrl, extraAllowedHost)
+                                // Renew LMS session after 12 minutes of waiting
+                                if (!waitingSessionRenewInFlight &&
+                                    monotonicNow - lastWaitingSessionRenewMillis >= SessionStage4Rules.WAITING_SESSION_RENEW_MILLIS
                                 ) {
-                                    lastWaitingReloadMillis = nowTick
-                                    logEvent(LogCategory.SESSION, "بررسی مجدد لینک جلسه در صفحه انتظار...")
-                                    wv.loadUrl(joinUrl)
+                                    waitingSessionRenewInFlight = true
+                                    lastWaitingSessionRenewMillis = monotonicNow
+                                    waitingSessionRenewJob?.cancel()
+                                    waitingSessionRenewJob = lifecycleScope.launch {
+                                        try {
+                                            val creds = app.container.credentialVault.load()
+                                            val prep = app.container.lmsClient.ensureSessionForWebView(creds?.username, creds?.password)
+                                            if (prep is WebViewSessionPrepResult.Ready) {
+                                                logEvent(LogCategory.SESSION, "نشست LMS در صفحه انتظار تمدید شد.")
+                                            }
+                                        } finally {
+                                            waitingSessionRenewInFlight = false
+                                            waitingSessionRenewJob = null
+                                        }
+                                    }
+                                }
+                                // Reload every 55s on LMS page, or 90s on BBB guest lobby, using freshest joinUrl from DB
+                                val reloadInterval = SessionStage4Rules.waitingReloadIntervalMillis(onBbbByUrl)
+                                if (monotonicNow - lastWaitingReloadMillis >= reloadInterval) {
+                                    lastWaitingReloadMillis = monotonicNow
+                                    val latestFromDb = if (isWakeTestSession() || classId.isBlank()) {
+                                        null
+                                    } else {
+                                        app.container.repository.getSessionById(classId)?.joinUrl
+                                    }
+                                    val targetReloadUrl = if (!latestFromDb.isNullOrBlank() &&
+                                        LmsUrlPolicy.isAllowedSessionUrl(latestFromDb, extraAllowedHost)
+                                    ) {
+                                        joinUrl = latestFromDb
+                                        latestFromDb
+                                    } else {
+                                        joinUrl
+                                    }
+                                    if (LmsUrlPolicy.isAllowedSessionUrl(targetReloadUrl, extraAllowedHost)) {
+                                        logEvent(LogCategory.SESSION, "بررسی مجدد لینک جلسه در صفحه انتظار...")
+                                        wv.loadUrl(targetReloadUrl)
+                                    }
                                 }
                                 continue
                             } else if (waitingRoomActive) {
                                 waitingRoomActive = false
                                 waitingSinceMillis = 0L
                                 lastWaitingReloadMillis = 0L
-                                loadStartedMillis = nowTick
+                                lastWaitingSessionRenewMillis = 0L
+                                loadStartedMillis = monotonicNow
                                 updateEntryStep(SessionStepStatus.IN_PROGRESS)
                             }
 
@@ -320,9 +416,17 @@ class SessionActivity : ComponentActivity() {
                                 continue
                             } else if (inspection.inMeeting) {
                                 detectedBbbDom = true
+                                if (joinedSessionAtMillis == null) {
+                                    joinedSessionAtMillis = serverNow
+                                    farewellCounter.markSessionJoined(serverNow)
+                                }
                                 showLoadingOverlayState.value = false
                                 showTopProgressState.value = false
                                 updateEntryStep(SessionStepStatus.DONE)
+                                if (!slideFitOnEntryDone) {
+                                    slideFitOnEntryDone = true
+                                    fitBbbSlideNow(wv = wv, delayMillis = 350L)
+                                }
                                 ClassAssistantService.updateStatus(
                                     this@SessionActivity,
                                     "وارد کلاس شدی • تنها شنونده"
@@ -344,7 +448,7 @@ class SessionActivity : ComponentActivity() {
                                 showTopProgressState.value = false
                             }
 
-                            if (!inspection.inMeeting && loadStartedMillis > 0L && System.currentTimeMillis() - loadStartedMillis >= 55_000L) {
+                            if (!inspection.inMeeting && loadStartedMillis > 0L && monotonicNow - loadStartedMillis >= 55_000L) {
                                 val uaMajor = Regex("Chrome/(\\d+)\\.").find(appliedUserAgent)?.groupValues?.getOrNull(1) ?: "?"
                                 val diagLine = buildString {
                                     append("وضعیت DOM: ${inspection.readyState.ifBlank { "نامشخص" }}")
@@ -384,16 +488,32 @@ class SessionActivity : ComponentActivity() {
                                 dismissSessionDetailsAndVerify(wv)
                             }
 
-                            // --- Chat observer & one-time greeting (opens mobile side panel automatically) ---
+                            // --- Chat observer & greeting evaluation (one-time auto-open respects user closing chat) ---
                             if (inspection.inMeeting) {
+                                val effectiveGreetingSettings = if (greetingEnabled) {
+                                    greetingSettings
+                                } else {
+                                    greetingSettings.copy(mode = ChatMessageMode.OFF)
+                                }
+                                val needChatForFarewell = !isWakeTestSession() &&
+                                    farewellSettings.mode != ChatMessageMode.OFF &&
+                                    !farewellSentFlag &&
+                                    !farewellCounter.isFarewellSent()
+                                val needChatForGreeting = (isWakeTestSession() && !greetingSentFlag) ||
+                                    (effectiveGreetingSettings.mode != ChatMessageMode.OFF && !greetingSentFlag)
+
                                 if (inspection.chatInputVisible) {
-                                    wv.evaluateJavascript(BbbAutomationScripts.INSTALL_CHAT_OBSERVER_JS, null)
-                                } else if (greetingEnabled &&
-                                    audioReadyForModalDismiss &&
-                                    (!isLateJoin || lateJoinGreetingController.isApproved()) &&
-                                    !chatPanelAutoOpenedOnce &&
-                                    !chatSendInFlight &&
-                                    progressState.value.closingStatus != SessionStepStatus.DONE
+                                    wv.evaluateJavascript(
+                                        BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                                        null
+                                    )
+                                } else if (SessionStage4Rules.shouldAutoOpenChatPanel(
+                                        alreadyAutoOpenedOnce = chatPanelAutoOpenedOnce,
+                                        chatInputVisible = inspection.chatInputVisible,
+                                        chatSendInFlight = chatSendInFlight,
+                                        audioReadyForModalDismiss = audioReadyForModalDismiss,
+                                        needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell
+                                    )
                                 ) {
                                     chatPanelAutoOpenedOnce = true
                                     lifecycleScope.launch {
@@ -402,44 +522,58 @@ class SessionActivity : ComponentActivity() {
                                         }
                                     }
                                 }
-                                val now = System.currentTimeMillis()
-                                val serverNow = app.container.lmsClient.serverClock.adjustedNowMillis()
-                                if (!isWakeTestSession() && startTimeMillis > 0L && app.container.lmsClient.serverClock.isSynced()) {
+
+                                val serverClock = app.container.lmsClient.serverClock
+                                if (!isWakeTestSession() && startTimeMillis > 0L && serverClock.isSynced()) {
                                     isLateJoin = OngoingSessionPolicy.isLateJoin(startTimeMillis, serverNow)
                                 }
-                                val greetingAlreadyDone =
-                                    progressState.value.greetingStatus == SessionStepStatus.DONE ||
-                                        triggerEngine?.isGreetingSent() == true
-                                if (greetingEnabled && !greetingAlreadyDone && !chatSendInFlight) {
-                                    when (lateJoinGreetingController.evaluateOnConnected(
-                                        isLateJoin = isLateJoin,
-                                        greetingEnabled = greetingEnabled,
-                                        alreadySent = greetingAlreadyDone,
-                                        sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
-                                    )) {
-                                        LateGreetingDecision.AUTO_SEND,
-                                        LateGreetingDecision.SEND_ONCE -> {
-                                            if (now - lastGreetingAttemptMillis >= 8_000L) {
-                                                val decision = triggerEngine?.onSessionConnected(greetingEnabled)
-                                                if (decision is MessageDecision.Send) {
-                                                    lastGreetingAttemptMillis = now
-                                                    sendAutoMessageWithPanelOpen(decision)
-                                                }
-                                            }
-                                        }
-                                        LateGreetingDecision.PROMPT_USER -> {
-                                            if (audioReadyForModalDismiss) {
-                                                lateGreetingPromptVisibleState.value = true
-                                            }
-                                        }
-                                        LateGreetingDecision.SKIP,
-                                        LateGreetingDecision.WAIT -> Unit
-                                    }
-                                }
 
-                                val endDecision = triggerEngine?.onClockTick(serverNow, greetingEnabled)
-                                if (endDecision is MessageDecision.Send && !chatSendInFlight) {
-                                    sendAutoMessageWithPanelOpen(endDecision)
+                                if (isWakeTestSession()) {
+                                    if (!greetingSentFlag && !chatSendInFlight && monotonicNow - lastGreetingAttemptMillis >= 8_000L) {
+                                        lastGreetingAttemptMillis = monotonicNow
+                                        sendAutoMessageWithPanelOpen(
+                                            kind = ActiveMessageKind.GREETING,
+                                            text = greetingSettings.sanitizedMessageText,
+                                            reason = "تست بیدار شدن",
+                                            allowAutoOpenPanel = true
+                                        )
+                                    }
+                                } else if (!greetingSentFlag && !chatSendInFlight) {
+                                    when (val action = ChatTimePolicy.evaluateGreeting(
+                                        session = buildSessionSnapshot(),
+                                        settings = effectiveGreetingSettings,
+                                        serverClock = serverClock,
+                                        alreadySent = greetingSentFlag
+                                    )) {
+                                        is TimeAwareChatAction.AutoSend -> {
+                                            if (monotonicNow - lastGreetingAttemptMillis >= 8_000L) {
+                                                lastGreetingAttemptMillis = monotonicNow
+                                                val allowAutoOpen = !chatPanelAutoOpenedOnce
+                                                if (allowAutoOpen) chatPanelAutoOpenedOnce = true
+                                                sendAutoMessageWithPanelOpen(
+                                                    kind = ActiveMessageKind.GREETING,
+                                                    text = action.text,
+                                                    reason = action.reason,
+                                                    allowAutoOpenPanel = allowAutoOpen
+                                                )
+                                            }
+                                        }
+                                        is TimeAwareChatAction.RequestConfirmation -> {
+                                            if (audioReadyForModalDismiss) {
+                                                chatConfirmController.request(
+                                                    kind = ConfirmMessageKind.GREETING,
+                                                    eventKey = "greeting|$classId",
+                                                    rawText = action.text,
+                                                    reason = action.reason,
+                                                    alreadySent = greetingSentFlag,
+                                                    sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                                )
+                                                pendingChatConfirmState.value = chatConfirmController.pending
+                                            }
+                                        }
+                                        is TimeAwareChatAction.Suppressed,
+                                        is TimeAwareChatAction.DuplicateBlocked -> Unit
+                                    }
                                 }
                             }
                         }
@@ -466,7 +600,12 @@ class SessionActivity : ComponentActivity() {
                             onStop = {
                                 ClassAssistantService.stop(this@SessionActivity)
                                 finish()
-                            }
+                            },
+                            showRoomActions = progress.entryStatus == SessionStepStatus.DONE &&
+                                errorText == null &&
+                                completedReason == null,
+                            onOpenChat = { openBbbChatNow() },
+                            onFitSlide = { fitBbbSlideNow(userTriggered = true) }
                         )
 
                         if (isNetworkOffline && completedReason == null) {
@@ -484,9 +623,20 @@ class SessionActivity : ComponentActivity() {
                         }
 
                         if (completedReason != null) {
-                            SessionCompletedOverlay(
-                                reasonText = completedReason.orEmpty()
-                            )
+                            if (isWaitingStopped) {
+                                SessionCompletedOverlay(
+                                    reasonText = completedReason.orEmpty(),
+                                    titleText = "انتظار متوقف شد",
+                                    subtitleText = "برای بررسی مجدد کلاس روی «تلاش مجدد» بزنید.",
+                                    onRetry = {
+                                        retryWaitingSession(app)
+                                    }
+                                )
+                            } else {
+                                SessionCompletedOverlay(
+                                    reasonText = completedReason.orEmpty()
+                                )
+                            }
                         } else if (errorText != null) {
                             SessionErrorOverlay(
                                 errorStep = errorStep,
@@ -517,7 +667,7 @@ class SessionActivity : ComponentActivity() {
                                                 lastLoadedUrlInFactory != joinUrl
                                             ) {
                                                 lastLoadedUrlInFactory = joinUrl
-                                                loadStartedMillis = System.currentTimeMillis()
+                                                loadStartedMillis = monotonicNowMillis()
                                                 loadUrl(joinUrl)
                                             }
                                         }
@@ -528,7 +678,7 @@ class SessionActivity : ComponentActivity() {
                                             LmsUrlPolicy.isAllowedSessionUrl(joinUrl, extraAllowedHost)
                                         ) {
                                             lastLoadedUrlInFactory = joinUrl
-                                            loadStartedMillis = System.currentTimeMillis()
+                                            loadStartedMillis = monotonicNowMillis()
                                             wv.loadUrl(joinUrl)
                                         }
                                     }
@@ -545,6 +695,76 @@ class SessionActivity : ComponentActivity() {
                                         detailText = loadingDetail
                                     )
                                 }
+                            }
+
+                            val pendingChatConfirm by pendingChatConfirmState
+                            val activeChatConfirm = pendingChatConfirm
+                            val pendingConfirmForBar by pendingQuickConfirmState
+                            val isQuickDialogOpen = pendingConfirmForBar != null
+                            LaunchedEffect(activeChatConfirm?.eventKey, isQuickDialogOpen) {
+                                val currentKey = activeChatConfirm?.eventKey ?: return@LaunchedEffect
+                                if (isQuickDialogOpen) return@LaunchedEffect
+                                while (pendingChatConfirmState.value?.eventKey == currentKey &&
+                                    pendingQuickConfirmState.value == null &&
+                                    completedReason == null && !sessionClosedCleanly
+                                ) {
+                                    delay(1_000L)
+                                    if (pendingQuickConfirmState.value != null) break
+                                    when (val tick = chatConfirmController.tickOneSecond(
+                                        sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                    )) {
+                                        is ChatConfirmationAction.Show -> pendingChatConfirmState.value = tick.pending
+                                        is ChatConfirmationAction.Dismissed -> {
+                                            pendingChatConfirmState.value = chatConfirmController.pending
+                                            if (tick.kind == ConfirmMessageKind.GREETING) {
+                                                progressState.value = progressState.value.copy(
+                                                    greetingStatus = SessionStepStatus.DISABLED,
+                                                    greetingLabel = "سلام ارسال نشد (پایان زمان)"
+                                                )
+                                            } else if (tick.kind == ConfirmMessageKind.FAREWELL) {
+                                                farewellCounter.onConfirmationDeclined()
+                                            }
+                                            logEvent(
+                                                LogCategory.MESSAGE,
+                                                "پنجره تأیید «${tick.kind.labelFa}» به پایان رسید؛ پیامی ارسال نشد."
+                                            )
+                                            break
+                                        }
+                                        else -> {
+                                            pendingChatConfirmState.value = chatConfirmController.pending
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if (activeChatConfirm != null && pendingConfirmForBar == null && completedReason == null && !sessionClosedCleanly) {
+                                QuickConfirmationBar(
+                                    pending = activeChatConfirm,
+                                    onSendClick = {
+                                        val action = chatConfirmController.onSend(
+                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                        )
+                                        pendingChatConfirmState.value = chatConfirmController.pending
+                                        if (action is ChatConfirmationAction.SendOnce) {
+                                            dispatchConfirmedChatMessage(action)
+                                        }
+                                    },
+                                    onCancelClick = {
+                                        val action = chatConfirmController.onCancel()
+                                        pendingChatConfirmState.value = chatConfirmController.pending
+                                        if (action is ChatConfirmationAction.Dismissed) {
+                                            if (action.kind == ConfirmMessageKind.GREETING) {
+                                                progressState.value = progressState.value.copy(
+                                                    greetingStatus = SessionStepStatus.DISABLED,
+                                                    greetingLabel = "سلام ارسال نشد (انتخاب شما)"
+                                                )
+                                            } else if (action.kind == ConfirmMessageKind.FAREWELL) {
+                                                farewellCounter.onConfirmationDeclined()
+                                            }
+                                        }
+                                        logEvent(LogCategory.MESSAGE, "تأیید پیام لغو شد؛ پیامی ارسال نشد.")
+                                    }
+                                )
                             }
 
                             SessionQuickCommentsBar(
@@ -571,12 +791,26 @@ class SessionActivity : ComponentActivity() {
                     val pendingConfirm by pendingQuickConfirmState
                     val activeConfirm = pendingConfirm
                     if (activeConfirm != null && completedReason == null && !sessionClosedCleanly) {
-                        AlertDialog(
+                        NimkatAlertDialog(
+                            title = "تأیید ارسال کامنت",
+                            icon = Icons.AutoMirrored.Filled.Send,
                             onDismissRequest = {
                                 quickCommentConfirmController.onCancel()
                                 pendingQuickConfirmState.value = null
                             },
-                            title = { Text("تأیید ارسال کامنت") },
+                            confirmText = "ارسال",
+                            onConfirm = {
+                                val action = quickCommentConfirmController.onConfirm(
+                                    sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                                )
+                                pendingQuickConfirmState.value = null
+                                if (action is QuickCommentAction.SendNow) {
+                                    sendQuickComment(action.chipIndex, action.text)
+                                }
+                            },
+                            confirmModifier = Modifier.testTag("quick_comment_confirm_send"),
+                            dismissModifier = Modifier.testTag("quick_comment_confirm_cancel"),
+                            modifier = Modifier.testTag("quick_comment_confirm_dialog"),
                             text = {
                                 Column {
                                     Text(
@@ -585,7 +819,8 @@ class SessionActivity : ComponentActivity() {
                                     )
                                     Surface(
                                         color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(top = 10.dp)
@@ -598,110 +833,7 @@ class SessionActivity : ComponentActivity() {
                                         )
                                     }
                                 }
-                            },
-                            confirmButton = {
-                                TextButton(
-                                    onClick = {
-                                        val action = quickCommentConfirmController.onConfirm(
-                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
-                                        )
-                                        pendingQuickConfirmState.value = null
-                                        if (action is QuickCommentAction.SendNow) {
-                                            sendQuickComment(action.chipIndex, action.text)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("quick_comment_confirm_send")
-                                ) {
-                                    Text("ارسال")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(
-                                    onClick = {
-                                        quickCommentConfirmController.onCancel()
-                                        pendingQuickConfirmState.value = null
-                                    },
-                                    modifier = Modifier.testTag("quick_comment_confirm_cancel")
-                                ) {
-                                    Text("انصراف")
-                                }
-                            },
-                            modifier = Modifier.testTag("quick_comment_confirm_dialog")
-                        )
-                    }
-
-                    val showLateGreetingPrompt by lateGreetingPromptVisibleState
-                    if (showLateGreetingPrompt && activeConfirm == null && completedReason == null && !sessionClosedCleanly) {
-                        AlertDialog(
-                            onDismissRequest = {
-                                lateJoinGreetingController.onDecline()
-                                lateGreetingPromptVisibleState.value = false
-                                progressState.value = progressState.value.copy(
-                                    greetingStatus = SessionStepStatus.DISABLED,
-                                    greetingLabel = "سلام ارسال نشد (انتخاب شما)"
-                                )
-                                logEvent(LogCategory.MESSAGE, "ورود دیرهنگام: به انتخاب شما سلام ارسال نشد.")
-                            },
-                            title = { Text("ورود دیرهنگام — سلام بدم؟") },
-                            text = {
-                                Column {
-                                    Text(
-                                        text = "بیشتر از ۱۰ دقیقه از شروع کلاس گذشته است. سلام خودکار ارسال نمی‌شود و پیش‌فرض «نه» است. آیا این پیام در چت کلاس ارسال شود؟",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 10.dp)
-                                    ) {
-                                        Text(
-                                            text = "«${MessageTriggerEngine.GREETING_MESSAGE}»",
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(12.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                Button(
-                                    onClick = {
-                                        lateJoinGreetingController.onDecline()
-                                        lateGreetingPromptVisibleState.value = false
-                                        progressState.value = progressState.value.copy(
-                                            greetingStatus = SessionStepStatus.DISABLED,
-                                            greetingLabel = "سلام ارسال نشد (انتخاب شما)"
-                                        )
-                                        logEvent(LogCategory.MESSAGE, "ورود دیرهنگام: به انتخاب شما سلام ارسال نشد.")
-                                    },
-                                    modifier = Modifier.testTag("late_greeting_confirm_skip")
-                                ) {
-                                    Text("نه (ارسال نشود)")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(
-                                    onClick = {
-                                        val approved = lateJoinGreetingController.onApprove(
-                                            sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
-                                        )
-                                        lateGreetingPromptVisibleState.value = false
-                                        if (approved) {
-                                            val decision = triggerEngine?.onSessionConnected(greetingEnabled)
-                                            if (decision is MessageDecision.Send) {
-                                                lastGreetingAttemptMillis = app.container.lmsClient.serverClock.adjustedNowMillis()
-                                                sendAutoMessageWithPanelOpen(decision)
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("late_greeting_confirm_send")
-                                ) {
-                                    Text("بله، ارسال سلام")
-                                }
-                            },
-                            modifier = Modifier.testTag("late_greeting_confirm_dialog")
+                            }
                         )
                     }
                 }
@@ -743,25 +875,52 @@ class SessionActivity : ComponentActivity() {
         ClassAssistantService.cancelAlarmAlert(this)
         val newClassId = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_ID).orEmpty()
         val newJoinUrl = intent.getStringExtra(ClassScheduler.EXTRA_JOIN_URL).orEmpty()
+        val newSourceDate = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
+        val newUserName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME).orEmpty()
         if (newJoinUrl.isBlank()) return
-        // Tapping the ongoing notification for the same class should not reload the room
-        if (newClassId == classId && newJoinUrl == joinUrl) return
+        val app = application as LmsAssistantApp
+        // Inside BBB (even if joinfuture changed to joinfast) or identical intent: never reload the room
+        if (!SessionStage4Rules.shouldReloadOnNewIntent(
+                currentClassId = classId,
+                currentJoinUrl = joinUrl,
+                newClassId = newClassId,
+                newJoinUrl = newJoinUrl,
+                isCurrentlyInsideBbb = isLikelyBbbPage()
+            )
+        ) {
+            if (newClassId == classId) {
+                if (newJoinUrl != joinUrl) joinUrl = newJoinUrl
+                if (newSourceDate.isNotBlank()) sourceDateLabel = newSourceDate
+                if (newUserName.isNotBlank()) userDisplayName = newUserName
+            }
+            return
+        }
 
         classId = newClassId
         classTitle = intent.getStringExtra(ClassScheduler.EXTRA_CLASS_TITLE) ?: "کلاس آنلاین LMS"
         joinUrl = newJoinUrl
+        sourceDateLabel = newSourceDate
+        userDisplayName = newUserName.ifBlank { app.container.userDisplayName.value.orEmpty() }
         startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
-        val app = application as LmsAssistantApp
         isLateJoin = resolveIsLateJoin(intent, startTimeMillis, app.container.lmsClient.serverClock)
-        triggerEngine = MessageTriggerEngine(classId, endTimeMillis)
+        farewellCounter = FarewellChatCounter()
+        greetingSentFlag = false
+        farewellSentFlag = false
+        joinedSessionAtMillis = null
+        lastSentMessageNorm = ""
+        lastSentMessageAtMillis = 0L
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
         classEndDetector.reset()
         sessionClosedCleanly = false
+        waitingStoppedState.value = false
         completedReasonState.value = null
         pendingAutoMessages.clear()
-        lateJoinGreetingController.reset(isLateJoin)
-        lateGreetingPromptVisibleState.value = false
+        chatConfirmController.reset()
+        pendingChatConfirmState.value = null
         lifecycleScope.launch {
             prepareAndLoadSession(app)
         }
@@ -810,6 +969,9 @@ class SessionActivity : ComponentActivity() {
                 app?.container?.repository?.log(LogCategory.ERROR, "نتیجه تست بیدار شدن: $detail", classTitle = title)
             }
         }
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
         unregisterNetworkMonitor()
         destroyWebViewSafely(webViewRef)
         webViewRef = null
@@ -954,7 +1116,7 @@ class SessionActivity : ComponentActivity() {
             return
         }
 
-        val now = System.currentTimeMillis()
+        val now = monotonicNowMillis()
         if (now - lastAudioTapMillis < 3_000L) return
 
         if (audioAttempts >= 6) {
@@ -1033,6 +1195,7 @@ class SessionActivity : ComponentActivity() {
                 val afterFirst = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterFirst == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» بسته شد و بسته شدن آن تأیید شد.")
+                    fitBbbSlideNow(wv = wv, delayMillis = 200L)
                     if (isWakeTestSession()) {
                         wakeTestModalClosed = true
                         maybeRecordWakeTestSuccess()
@@ -1047,6 +1210,7 @@ class SessionActivity : ComponentActivity() {
                 val afterSecond = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterSecond == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» با تلاش دوم بسته شد و تأیید شد.")
+                    fitBbbSlideNow(wv = wv, delayMillis = 200L)
                     if (isWakeTestSession()) {
                         wakeTestModalClosed = true
                         maybeRecordWakeTestSuccess()
@@ -1056,6 +1220,55 @@ class SessionActivity : ComponentActivity() {
                 }
             } finally {
                 sessionDetailsDismissInFlight = false
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        webViewRef?.let { wv ->
+            fitBbbSlideNow(wv = wv, delayMillis = 250L)
+        }
+    }
+
+    private fun openBbbChatNow() {
+        val wv = webViewRef ?: run {
+            setQuickFeedback("صفحه آماده نیست", isError = true)
+            return
+        }
+        if (!isLikelyBbbPage() && !detectedBbbDom) {
+            setQuickFeedback("ابتدا وارد اتاق کلاس شوید", isError = true)
+            return
+        }
+        lifecycleScope.launch {
+            val opened = ensureMobileChatPanelOpen(wv)
+            if (opened) {
+                setQuickFeedback("پنل چت کلاس باز شد", isError = false)
+            } else {
+                setQuickFeedback("دکمه چت هنوز در دسترس نیست", isError = true)
+            }
+        }
+    }
+
+    internal fun fitBbbSlideNow(
+        wv: WebView? = webViewRef,
+        delayMillis: Long = 0L,
+        userTriggered: Boolean = false
+    ) {
+        val target = wv ?: return
+        if (sessionClosedCleanly || webViewRef !== target) return
+        if (!userTriggered && !isLikelyBbbPage() && !detectedBbbDom) return
+        lifecycleScope.launch {
+            if (delayMillis > 0L) delay(delayMillis)
+            if (sessionClosedCleanly || webViewRef !== target) return@launch
+            val result = evalJsString(target, BbbAutomationScripts.FIT_SLIDE_TO_SCREEN_JS)
+            if (userTriggered) {
+                val msg = when (result) {
+                    "clicked_fit_to_width", "already_active" -> "اسلاید متناسب با صفحه تنظیم شد."
+                    else -> "نمایش صفحه بازتنظیم شد."
+                }
+                setQuickFeedback(msg, isError = false)
+                logEvent(LogCategory.SESSION, "تنظیم دستی اسلاید روی صفحه ($result).")
             }
         }
     }
@@ -1079,10 +1292,14 @@ class SessionActivity : ComponentActivity() {
      * then returns true once #message-input is visible and ready.
      */
     private suspend fun ensureMobileChatPanelOpen(wv: WebView): Boolean {
+        val app = application as LmsAssistantApp
         repeat(4) {
             val res = evalJsString(wv, BbbAutomationScripts.OPEN_CHAT_PANEL_JS)
             if (res == "already_open") {
-                wv.evaluateJavascript(BbbAutomationScripts.INSTALL_CHAT_OBSERVER_JS, null)
+                wv.evaluateJavascript(
+                    BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                    null
+                )
                 return true
             }
             if (res == "clicked_users_drawer" || res == "clicked_public_chat") {
@@ -1095,55 +1312,89 @@ class SessionActivity : ComponentActivity() {
     }
 
     /**
-     * Sends a message (greeting / closing / quick comment) after ensuring the mobile chat panel is open,
-     * and verifies delivery by checking if the message appeared in chat or cleared the input.
+     * Sends a message (greeting / farewell / quick comment) after ensuring chat panel is open
+     * (when [allowAutoOpenPanel] is true), and verifies delivery in the DOM.
      */
-    private suspend fun sendMessageViaOpenChat(wv: WebView, text: String): String {
-        val panelOpened = ensureMobileChatPanelOpen(wv)
+    private suspend fun sendMessageViaOpenChat(
+        wv: WebView,
+        text: String,
+        allowAutoOpenPanel: Boolean = true
+    ): String {
+        val panelOpened = if (allowAutoOpenPanel) {
+            ensureMobileChatPanelOpen(wv)
+        } else {
+            evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
+        }
         if (!panelOpened) return "panel_closed"
+
+        val sendTime = monotonicNowMillis()
+        lastSentMessageNorm = PersianTextUtils.normalizePersianForMatch(text)
+        lastSentMessageAtMillis = sendTime
 
         val sendRes = evalJsString(wv, BbbAutomationScripts.buildSendChatMessageJs(text))
         if (sendRes != "clicked_send" && sendRes != "pressed_enter") {
+            lastSentMessageNorm = ""
+            lastSentMessageAtMillis = 0L
             return sendRes
         }
         delay(450L)
-        return evalJsString(wv, BbbAutomationScripts.buildVerifyChatMessageSentJs(text))
+        val verified = evalJsString(wv, BbbAutomationScripts.buildVerifyChatMessageSentJs(text))
+        if (verified == "verified_in_list" || verified == "verified_cleared") {
+            lastSentMessageAtMillis = monotonicNowMillis()
+            fitBbbSlideNow(wv = wv, delayMillis = 200L)
+        }
+        return verified
     }
 
-    private fun sendAutoMessageWithPanelOpen(decision: MessageDecision.Send) {
+    private fun sendAutoMessageWithPanelOpen(
+        kind: ActiveMessageKind,
+        text: String,
+        reason: String,
+        allowAutoOpenPanel: Boolean
+    ) {
         if (sessionClosedCleanly || classEndDetector.isConfirmed()) {
             return
         }
-        val wv = webViewRef
-        if (wv == null) {
-            triggerEngine?.rollbackUnsent(decision.kind)
+        val wv = webViewRef ?: run {
+            if (kind == ActiveMessageKind.FAREWELL) {
+                farewellSentFlag = false
+                farewellCounter.rollbackUnsent()
+            } else {
+                greetingSentFlag = false
+            }
             return
         }
         if (chatSendInFlight) {
-            // Never drop a triggered greeting or closing message if another send is in flight
-            if (pendingAutoMessages.none { it.kind == decision.kind }) {
-                pendingAutoMessages.addLast(decision)
+            if (pendingAutoMessages.none { it.kind == kind }) {
+                pendingAutoMessages.addLast(QueuedAutoMessage(kind, text, reason, allowAutoOpenPanel))
             }
             return
         }
         chatSendInFlight = true
-        if (decision.kind == MessageKind.GREETING) {
+        if (kind == ActiveMessageKind.GREETING) {
             updateGreetingStep(SessionStepStatus.IN_PROGRESS)
         }
 
         lifecycleScope.launch {
             try {
                 if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@launch
-                val result = sendMessageViaOpenChat(wv, decision.text)
+                val result = sendMessageViaOpenChat(wv, text, allowAutoOpenPanel = allowAutoOpenPanel)
                 if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@launch
                 val verified = (result == "verified_in_list" || result == "verified_cleared")
                 val app = application as LmsAssistantApp
+                val verifiedAt = unifiedNowMillis()
                 if (verified) {
-                    when (decision.kind) {
-                        MessageKind.GREETING -> {
+                    when (kind) {
+                        ActiveMessageKind.GREETING -> {
+                            greetingSentFlag = true
+                            chatConfirmController.markAlreadySent(ConfirmMessageKind.GREETING)
+                            pendingChatConfirmState.value = chatConfirmController.pending
                             updateGreetingStep(SessionStepStatus.DONE)
-                            if (!isWakeTestSession()) {
-                                app.container.repository.markGreetingSent(classId)
+                            if (!isWakeTestSession() && classId.isNotBlank()) {
+                                app.container.repository.markGreetingSentDurable(
+                                    buildSessionSnapshot(),
+                                    nowMillis = verifiedAt
+                                )
                             }
                             ClassAssistantService.updateStatus(
                                 this@SessionActivity,
@@ -1155,41 +1406,50 @@ class SessionActivity : ComponentActivity() {
                                 maybeRecordWakeTestSuccess()
                             }
                         }
-                        MessageKind.CLOSING_BY_CHAT,
-                        MessageKind.CLOSING_BY_TIME -> {
+                        ActiveMessageKind.FAREWELL -> {
+                            farewellSentFlag = true
+                            farewellCounter.onConfirmationApproved()
+                            chatConfirmController.markAlreadySent(ConfirmMessageKind.FAREWELL)
+                            pendingChatConfirmState.value = chatConfirmController.pending
                             progressState.value = progressState.value.copy(
                                 closingStatus = SessionStepStatus.DONE,
-                                closingLabel = "خسته نباشید ارسال شد"
+                                closingLabel = "خداحافظی ارسال شد"
                             )
-                            if (!isWakeTestSession()) {
-                                // Sending closing message is a user chat flag ONLY; never marks class ended on server.
-                                app.container.repository.markClosingSent(classId)
+                            if (!isWakeTestSession() && classId.isNotBlank()) {
+                                // Sending farewell is a user chat flag ONLY; never marks class ended on server.
+                                app.container.repository.markFarewellSentDurable(
+                                    buildSessionSnapshot(),
+                                    nowMillis = verifiedAt
+                                )
                             }
                             ClassAssistantService.updateStatus(
                                 this@SessionActivity,
-                                "پیام «${decision.text}» ارسال شد",
+                                "پیام «$text» ارسال شد",
                                 closingSent = true
                             )
                         }
                     }
                     app.container.repository.log(
                         LogCategory.MESSAGE,
-                        "ارسال تأییدشده پیام «${decision.text}» ($result)",
+                        "ارسال تأییدشده پیام «$text» ($result) — $reason",
                         classTitle = classTitle
                     )
                 } else {
-                    when (decision.kind) {
-                        MessageKind.GREETING -> updateGreetingStep(SessionStepStatus.FAILED)
-                        MessageKind.CLOSING_BY_CHAT,
-                        MessageKind.CLOSING_BY_TIME -> {
+                    when (kind) {
+                        ActiveMessageKind.GREETING -> {
+                            greetingSentFlag = false
+                            updateGreetingStep(SessionStepStatus.FAILED)
+                        }
+                        ActiveMessageKind.FAREWELL -> {
+                            farewellSentFlag = false
+                            farewellCounter.rollbackUnsent()
                             progressState.value = progressState.value.copy(
                                 closingStatus = SessionStepStatus.FAILED,
-                                closingLabel = "خسته نباشید ارسال نشد"
+                                closingLabel = "خداحافظی ارسال نشد"
                             )
                         }
                     }
-                    triggerEngine?.rollbackUnsent(decision.kind)
-                    logEvent(LogCategory.ERROR, "ارسال پیام «${decision.text}» تأیید نشد (وضعیت: $result).")
+                    logEvent(LogCategory.ERROR, "ارسال پیام «$text» تأیید نشد (وضعیت: $result)؛ پرچم پایدار ثبت نشد.")
                 }
             } finally {
                 chatSendInFlight = false
@@ -1205,18 +1465,76 @@ class SessionActivity : ComponentActivity() {
         }
         if (chatSendInFlight || webViewRef == null) return
         val next = pendingAutoMessages.removeFirstOrNull() ?: return
-        sendAutoMessageWithPanelOpen(next)
+        sendAutoMessageWithPanelOpen(next.kind, next.text, next.reason, next.allowAutoOpenPanel)
+    }
+
+    private fun stopWaitingGracefully(waitedMinutes: Int) {
+        if (sessionClosedCleanly) return
+        sessionClosedCleanly = true
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
+        val stopMessage = SessionStage4Rules.buildWaitingStoppedMessage(waitedMinutes)
+        waitingRoomActive = false
+        waitingSinceMillis = 0L
+        lastWaitingReloadMillis = 0L
+        lastWaitingSessionRenewMillis = 0L
+        loadStartedMillis = 0L
+        pendingAutoMessages.clear()
+        quickCommentConfirmController.onSessionClosed()
+        pendingQuickConfirmState.value = null
+        chatConfirmController.onSessionClosed()
+        pendingChatConfirmState.value = null
+        errorState.value = null
+        errorStepState.value = null
+        showLoadingOverlayState.value = false
+        showTopProgressState.value = false
+        showAudioRetryState.value = false
+        waitingStoppedState.value = true
+        completedReasonState.value = stopMessage
+        updateEntryStep(SessionStepStatus.DISABLED, stopMessage)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val staleWv = webViewRef
+        webViewRef = null
+        lastLoadedUrlInFactory = ""
+        staleWv?.post { destroyWebViewSafely(staleWv) }
+
+        logEvent(LogCategory.SESSION, stopMessage)
+        ClassAssistantService.stop(this)
+    }
+
+    private fun retryWaitingSession(app: LmsAssistantApp) {
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
+        sessionClosedCleanly = false
+        waitingStoppedState.value = false
+        completedReasonState.value = null
+        waitingRoomActive = false
+        waitingSinceMillis = 0L
+        lastWaitingReloadMillis = 0L
+        lastWaitingSessionRenewMillis = 0L
+        loadStartedMillis = 0L
+        retryGenerationState.value += 1
+        applyLockScreenWakeFlags()
+        lifecycleScope.launch {
+            prepareAndLoadSession(app)
+        }
     }
 
     private fun completeSessionCleanly(reasonFa: String) {
         if (sessionClosedCleanly) return
         sessionClosedCleanly = true
-        triggerEngine?.markSessionClosed()
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
+        waitingStoppedState.value = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
-        lateJoinGreetingController.onSessionClosed()
-        lateGreetingPromptVisibleState.value = false
+        chatConfirmController.onSessionClosed()
+        pendingChatConfirmState.value = null
         errorState.value = null
         errorStepState.value = null
         showLoadingOverlayState.value = false
@@ -1261,6 +1579,31 @@ class SessionActivity : ComponentActivity() {
         }
     }
 
+    private fun dispatchConfirmedChatMessage(action: ChatConfirmationAction.SendOnce) {
+        if (sessionClosedCleanly || classEndDetector.isConfirmed()) return
+        val monotonicNow = monotonicNowMillis()
+        when (action.kind) {
+            ConfirmMessageKind.GREETING -> {
+                lastGreetingAttemptMillis = monotonicNow
+                sendAutoMessageWithPanelOpen(
+                    kind = ActiveMessageKind.GREETING,
+                    text = action.text,
+                    reason = "ارسال سلام پس از تأیید کاربر",
+                    allowAutoOpenPanel = true
+                )
+            }
+            ConfirmMessageKind.FAREWELL -> {
+                farewellCounter.onConfirmationApproved()
+                sendAutoMessageWithPanelOpen(
+                    kind = ActiveMessageKind.FAREWELL,
+                    text = action.text,
+                    reason = "ارسال خداحافظی پس از تأیید کاربر",
+                    allowAutoOpenPanel = true
+                )
+            }
+        }
+    }
+
     private fun sendQuickComment(chipIndex: Int, comment: String) {
         val clean = comment.trim()
         if (clean.isEmpty()) return
@@ -1285,23 +1628,40 @@ class SessionActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             try {
-                val result = sendMessageViaOpenChat(wv, clean)
+                val result = sendMessageViaOpenChat(wv, clean, allowAutoOpenPanel = true)
                 val verified = (result == "verified_in_list" || result == "verified_cleared")
                 if (verified) {
                     updateChipStatus(chipIndex, QuickChipStatus.SENT)
                     setQuickFeedback("ارسال شد: «$clean»", isError = false)
                     val app = application as LmsAssistantApp
-                    if (clean == MessageTriggerEngine.GREETING_MESSAGE) {
+                    val verifiedAt = unifiedNowMillis()
+                    val normalizedClean = PersianTextUtils.normalizePersianForMatch(clean)
+                    val normalizedGreeting = PersianTextUtils.normalizePersianForMatch(greetingSettings.sanitizedMessageText)
+                    if (normalizedClean.isNotEmpty() && normalizedClean == normalizedGreeting) {
+                        greetingSentFlag = true
+                        chatConfirmController.markAlreadySent(ConfirmMessageKind.GREETING)
+                        pendingChatConfirmState.value = chatConfirmController.pending
                         updateGreetingStep(SessionStepStatus.DONE)
-                        triggerEngine?.restoreFlags(greetingAlreadySent = true, closingAlreadySent = false)
-                        app.container.repository.markGreetingSent(classId)
-                    } else if (clean == MessageTriggerEngine.CLOSING_MESSAGE) {
+                        if (!isWakeTestSession() && classId.isNotBlank()) {
+                            app.container.repository.markGreetingSentDurable(
+                                buildSessionSnapshot(),
+                                nowMillis = verifiedAt
+                            )
+                        }
+                    } else if (farewellCounter.onUserSentMessage(clean, farewellSettings)) {
+                        farewellSentFlag = true
+                        chatConfirmController.markAlreadySent(ConfirmMessageKind.FAREWELL)
+                        pendingChatConfirmState.value = chatConfirmController.pending
                         progressState.value = progressState.value.copy(
                             closingStatus = SessionStepStatus.DONE,
-                            closingLabel = "خسته نباشید ارسال شد"
+                            closingLabel = "خداحافظی ارسال شد (دستی)"
                         )
-                        triggerEngine?.restoreFlags(greetingAlreadySent = false, closingAlreadySent = true)
-                        app.container.repository.markClosingSent(classId)
+                        if (!isWakeTestSession() && classId.isNotBlank()) {
+                            app.container.repository.markFarewellSentDurable(
+                                buildSessionSnapshot(),
+                                nowMillis = verifiedAt
+                            )
+                        }
                     }
                     app.container.repository.log(
                         LogCategory.MESSAGE,
@@ -1334,10 +1694,15 @@ class SessionActivity : ComponentActivity() {
 
     private fun failSession(step: String, message: String, url: String = "") {
         if (sessionClosedCleanly || classEndDetector.isConfirmed()) return
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
+        waitingStoppedState.value = false
+        pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
-        lateJoinGreetingController.onSessionClosed()
-        lateGreetingPromptVisibleState.value = false
+        chatConfirmController.onSessionClosed()
+        pendingChatConfirmState.value = null
         val staleWv = webViewRef
         webViewRef = null
         lastLoadedUrlInFactory = ""
@@ -1347,6 +1712,16 @@ class SessionActivity : ComponentActivity() {
         errorStepState.value = step
         errorState.value = message
         updateEntryStep(SessionStepStatus.FAILED)
+        val app = application as LmsAssistantApp
+        if (!isWakeTestSession() && classId.isNotBlank()) {
+            lifecycleScope.launch {
+                app.container.repository.updateUserAttendance(
+                    classId,
+                    UserAttendanceStatus.ERROR,
+                    SessionStatus.ERROR
+                )
+            }
+        }
         val safeUrl = BbbWebViewConfig.redactSensitiveUrl(url)
         if (isWakeTestSession() && !wakeTestOutcomeRecorded) {
             wakeTestOutcomeRecorded = true
@@ -1357,16 +1732,132 @@ class SessionActivity : ComponentActivity() {
             )
         }
         logEvent(LogCategory.ERROR, "مرحله «$step»: $message" + if (safeUrl.isNotBlank()) " | $safeUrl" else "")
-        val app = application as LmsAssistantApp
         app.container.recordDiagnostic(
             DiagnosticSnapshot(
-                timestampMillis = System.currentTimeMillis(),
+                timestampMillis = unifiedNowMillis(),
                 stageFa = step,
                 loginResultFa = "انجام شد",
                 entryUrls = if (safeUrl.isNotBlank()) listOf(safeUrl) else emptyList(),
                 errorDetail = message
             )
         )
+    }
+
+    private fun unifiedNowMillis(): Long =
+        (application as LmsAssistantApp).container.lmsClient.serverClock.adjustedNowMillis()
+
+    private fun monotonicNowMillis(): Long = SystemClock.elapsedRealtime()
+
+    private fun resolveCurrentUserDisplayName(app: LmsAssistantApp): String =
+        userDisplayName.ifBlank { app.container.userDisplayName.value.orEmpty() }
+
+    private fun buildSessionSnapshot(): ClassSession = ClassSession(
+        id = classId,
+        title = classTitle,
+        startTimeMillis = startTimeMillis,
+        endTimeMillis = endTimeMillis,
+        joinUrl = joinUrl,
+        sourceDateLabel = sourceDateLabel,
+        greetingSent = greetingSentFlag,
+        closingSent = farewellSentFlag
+    )
+
+    private fun handleIncomingChatMessage(
+        messageId: String?,
+        senderId: String?,
+        senderName: String,
+        text: String,
+        isSelf: Boolean,
+        isInstructor: Boolean,
+        isPreJoin: Boolean
+    ) {
+        if (sessionClosedCleanly || classEndDetector.isConfirmed() || isWakeTestSession()) return
+        val app = application as LmsAssistantApp
+        val serverClock = app.container.lmsClient.serverClock
+        val serverNow = serverClock.adjustedNowMillis()
+        val monotonicNow = monotonicNowMillis()
+
+        // 8-second echo guard: ignore our own recently dispatched message if DOM echoes it
+        if (SessionStage4Rules.isEchoMessage(
+                incomingText = text,
+                lastSentTextNorm = lastSentMessageNorm,
+                lastSentAtMillis = lastSentMessageAtMillis,
+                nowMillis = monotonicNow
+            )
+        ) {
+            return
+        }
+
+        // Manual farewell detection from user's own chat messages
+        if (isSelf && farewellCounter.onUserSentMessage(text, farewellSettings)) {
+            farewellSentFlag = true
+            chatConfirmController.markAlreadySent(ConfirmMessageKind.FAREWELL)
+            pendingChatConfirmState.value = chatConfirmController.pending
+            progressState.value = progressState.value.copy(
+                closingStatus = SessionStepStatus.DONE,
+                closingLabel = "خداحافظی ارسال شد (دستی)"
+            )
+            if (classId.isNotBlank()) {
+                lifecycleScope.launch {
+                    app.container.repository.markFarewellSentDurable(
+                        buildSessionSnapshot(),
+                        nowMillis = serverNow
+                    )
+                }
+            }
+            logEvent(LogCategory.MESSAGE, "خداحافظی دستی کاربر در چت تشخیص داده شد؛ ارسال خودکار متوقف شد.")
+            return
+        }
+
+        val counterDecision = farewellCounter.onChatMessageReceived(
+            messageId = messageId,
+            senderId = senderId,
+            senderName = senderName,
+            text = text,
+            receivedAtMillis = serverNow,
+            isSelf = isSelf,
+            isInstructor = isInstructor,
+            isPreJoin = isPreJoin,
+            settings = farewellSettings
+        )
+
+        val policyAction = ChatTimePolicy.evaluateFarewell(
+            session = buildSessionSnapshot(),
+            settings = farewellSettings,
+            serverClock = serverClock,
+            counterDecision = counterDecision,
+            alreadySent = farewellSentFlag,
+            joinedAtMillis = joinedSessionAtMillis
+        )
+
+        when (policyAction) {
+            is TimeAwareChatAction.AutoSend -> {
+                val allowAutoOpen = !chatPanelAutoOpenedOnce
+                if (allowAutoOpen) chatPanelAutoOpenedOnce = true
+                sendAutoMessageWithPanelOpen(
+                    kind = ActiveMessageKind.FAREWELL,
+                    text = policyAction.text,
+                    reason = policyAction.reason,
+                    allowAutoOpenPanel = allowAutoOpen
+                )
+            }
+            is TimeAwareChatAction.RequestConfirmation -> {
+                val req = chatConfirmController.request(
+                    kind = ConfirmMessageKind.FAREWELL,
+                    eventKey = "farewell|$classId",
+                    rawText = policyAction.text,
+                    reason = policyAction.reason,
+                    alreadySent = farewellSentFlag,
+                    sessionClosed = sessionClosedCleanly || classEndDetector.isConfirmed()
+                )
+                pendingChatConfirmState.value = chatConfirmController.pending
+                if (req is ChatConfirmationAction.Ignore) {
+                    farewellCounter.onConfirmationDeferred()
+                }
+            }
+            is TimeAwareChatAction.Suppressed,
+            is TimeAwareChatAction.DuplicateBlocked -> Unit
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1386,9 +1877,8 @@ class SessionActivity : ComponentActivity() {
         with(webView.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
-            useWideViewPort = true
-            loadWithOverviewMode = true
+            useWideViewPort = BbbWebViewConfig.USE_WIDE_VIEWPORT
+            loadWithOverviewMode = BbbWebViewConfig.LOAD_WITH_OVERVIEW_MODE
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
@@ -1399,9 +1889,9 @@ class SessionActivity : ComponentActivity() {
             mediaPlaybackRequiresUserGesture = false
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = true
-            // Use modern desktop Chrome UA (minimum Chrome 134) so BigBlueButton accepts the browser
-            // as modern desktop Chrome and diagnostics report the exact applied WebView UA
-            val resolvedUa = BbbWebViewConfig.buildDesktopChromeUserAgent(userAgentString)
+            // Use modern mobile Chrome UA (minimum Chrome 134) with standard viewport so BBB
+            // accepts the browser and renders its responsive mobile layout without slide overflow
+            val resolvedUa = BbbWebViewConfig.buildModernMobileChromeUserAgent(userAgentString)
             userAgentString = resolvedUa
             appliedUserAgent = userAgentString
         }
@@ -1409,21 +1899,44 @@ class SessionActivity : ComponentActivity() {
         webView.addJavascriptInterface(
             object {
                 @JavascriptInterface
+                fun onChatMessageV2(payloadJson: String?) {
+                    val raw = payloadJson.orEmpty()
+                    if (raw.isBlank()) return
+                    val parsed = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                    val messageId = parsed.optString("id").takeIf { it.isNotBlank() }
+                    val senderId = if (parsed.isNull("senderId")) null else parsed.optString("senderId").takeIf { it.isNotBlank() }
+                    val sender = parsed.optString("sender").orEmpty()
+                    val text = parsed.optString("text").orEmpty()
+                    val isSelf = parsed.optBoolean("isSelf", false)
+                    val isInstructor = parsed.optBoolean("isInstructor", false)
+                    val isPreJoin = parsed.optBoolean("isPreJoin", false)
+                    runOnUiThread {
+                        handleIncomingChatMessage(
+                            messageId = messageId,
+                            senderId = senderId,
+                            senderName = sender,
+                            text = text,
+                            isSelf = isSelf,
+                            isInstructor = isInstructor,
+                            isPreJoin = isPreJoin
+                        )
+                    }
+                }
+
+                @JavascriptInterface
                 fun onChatMessage(messageId: String?, senderName: String?, text: String?) {
                     val safeText = text.orEmpty()
                     val safeSender = senderName.orEmpty()
                     runOnUiThread {
-                        if (sessionClosedCleanly || classEndDetector.isConfirmed()) return@runOnUiThread
-                        val decision = triggerEngine?.onChatMessageReceived(
+                        handleIncomingChatMessage(
                             messageId = messageId,
+                            senderId = null,
                             senderName = safeSender,
                             text = safeText,
                             isSelf = false,
-                            greetingEnabled = greetingEnabled
+                            isInstructor = false,
+                            isPreJoin = false
                         )
-                        if (decision is MessageDecision.Send) {
-                            sendAutoMessageWithPanelOpen(decision)
-                        }
                     }
                 }
             },
@@ -1520,7 +2033,7 @@ class SessionActivity : ComponentActivity() {
                 return if (LmsUrlPolicy.isAllowedSessionUrl(url, extraAllowedHost)) {
                     false
                 } else {
-                    val hostHint = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty()
+                    val hostHint = runCatching { url.toUri().host }.getOrNull().orEmpty()
                     val msg = "هدایت به دامنه خارج از لیست مجاز مسدود شد ($hostHint)."
                     logEvent(LogCategory.ERROR, msg)
                     true
@@ -1585,7 +2098,7 @@ class SessionActivity : ComponentActivity() {
                 val safeUrl = BbbWebViewConfig.redactSensitiveUrl(request?.url?.toString().orEmpty())
                 val code = error?.errorCode ?: 0
                 val desc = error?.description?.toString().orEmpty().ifBlank { "خطای بارگذاری شبکه" }
-                val hostHint = runCatching { android.net.Uri.parse(safeUrl).host }.getOrNull().orEmpty()
+                val hostHint = runCatching { safeUrl.toUri().host }.getOrNull().orEmpty()
                 if (request?.isForMainFrame == true) {
                     failedDueToNetwork = true
                     val message = if (code == ERROR_HOST_LOOKUP) {
@@ -1635,15 +2148,14 @@ class SessionActivity : ComponentActivity() {
                 handler: SslErrorHandler?,
                 error: SslError?
             ) {
-                // Strictly refuse invalid TLS certificates; never bypass SSL errors
                 handler?.cancel()
-                val primaryCode = error?.primaryError ?: -1
-                val badUrl = BbbWebViewConfig.redactSensitiveUrl(error?.url.orEmpty().ifBlank { currentUrlState.value })
-                failSession(
-                    step = "گواهی امنیتی سرور جلسه (SSL)",
-                    message = "اتصال امن HTTPS به سرور جلسه تأیید نشد (کد خطا: $primaryCode).",
-                    url = badUrl
-                )
+                val rawErr = error?.url.orEmpty()
+                val badUrl = BbbWebViewConfig.redactSensitiveUrl(rawErr.ifBlank { currentUrlState.value })
+                if (SessionStage4Rules.shouldFailOnSslError(rawErr, currentUrlState.value.ifBlank { joinUrl })) {
+                    failSession("گواهی امنیتی سرور جلسه (SSL)", com.example.network.LmsSessionClient.SSL_ERROR_MESSAGE_FA, badUrl)
+                } else {
+                    logEvent(LogCategory.ERROR, "خطای گواهی امنیتی منبع جانبی مسدود شد: $badUrl")
+                }
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -1689,23 +2201,32 @@ class SessionActivity : ComponentActivity() {
         showTopProgressState.value = false
         showAudioRetryState.value = false
         detectedBbbDom = false
+        slideFitOnEntryDone = false
         waitingRoomActive = false
         waitingSinceMillis = 0L
         lastWaitingReloadMillis = 0L
+        lastWaitingSessionRenewMillis = 0L
+        waitingSessionRenewJob?.cancel()
+        waitingSessionRenewJob = null
+        waitingSessionRenewInFlight = false
         pageFinishedOnce = false
         lastLoadedUrlInFactory = ""
         audioAttempts = 0
         lastAudioTapMillis = 0L
         lastGreetingAttemptMillis = 0L
+        lastSentMessageNorm = ""
+        lastSentMessageAtMillis = 0L
+        joinedSessionAtMillis = null
         chatSendInFlight = false
         chatPanelAutoOpenedOnce = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
-        lateJoinGreetingController.reset(isLateJoin)
-        lateGreetingPromptVisibleState.value = false
+        chatConfirmController.reset()
+        pendingChatConfirmState.value = null
         classEndDetector.reset()
         sessionClosedCleanly = false
+        waitingStoppedState.value = false
         completedReasonState.value = null
         sessionDetailsDismissInFlight = false
         wakeTestAudioDone = false
@@ -1717,6 +2238,12 @@ class SessionActivity : ComponentActivity() {
 
         val settings = app.container.settingsStore.getCurrent()
         // Explicit wake-up test always verifies full pipeline (listen-only audio + modal close + greeting)
+        greetingSettings = if (isWakeTestSession()) {
+            settings.greetingSettings.copy(mode = ChatMessageMode.AUTO)
+        } else {
+            settings.greetingSettings
+        }
+        farewellSettings = settings.farewellSettings
         greetingEnabled = if (isWakeTestSession()) true else settings.greetingEnabled
         joinAudioEnabled = if (isWakeTestSession()) true else settings.joinAudioEnabled
         confirmBeforeQuickComment = settings.confirmBeforeQuickComment
@@ -1724,11 +2251,23 @@ class SessionActivity : ComponentActivity() {
         quickCommentsState.value = settings.quickComments
 
         val persisted = if (isWakeTestSession()) null else app.container.repository.getSessionById(classId)
-        val greetDone = persisted?.greetingSent == true
-        val closeDone = persisted?.closingSent == true
-        if (persisted != null) {
-            triggerEngine?.restoreFlags(greetDone, closeDone)
+        if (sourceDateLabel.isBlank() && persisted?.sourceDateLabel?.isNotBlank() == true) {
+            sourceDateLabel = persisted.sourceDateLabel
         }
+        if (userDisplayName.isBlank()) {
+            userDisplayName = app.container.userDisplayName.value.orEmpty()
+        }
+        val durableFlags = if (isWakeTestSession()) {
+            null
+        } else {
+            app.container.repository.getSessionMessageFlags(buildSessionSnapshot())
+        }
+        val greetDone = persisted?.greetingSent == true || durableFlags?.greetingSent == true
+        val closeDone = persisted?.closingSent == true || durableFlags?.farewellSent == true
+        greetingSentFlag = greetDone
+        farewellSentFlag = closeDone
+        farewellCounter = FarewellChatCounter(initialFarewellSent = closeDone)
+        chatConfirmController.reset(greetingAlreadySent = greetDone, farewellAlreadySent = closeDone)
         if (isWakeTestSession()) {
             ClassScheduler.recordWakeTestOutcome(
                 context = this,
@@ -1801,7 +2340,7 @@ class SessionActivity : ComponentActivity() {
             UserAttendanceStatus.ACTIVE_LISTENING,
             SessionStatus.ACTIVE_LISTENING
         )
-        loadStartedMillis = System.currentTimeMillis()
+        loadStartedMillis = monotonicNowMillis()
         val existingWv = webViewRef
         readyToLoadState.value = true
         if (existingWv != null && existingWv.isAttachedToWindow) {
@@ -1819,4 +2358,92 @@ class SessionActivity : ComponentActivity() {
             app.container.repository.log(category, message, classTitle = classTitle)
         }
     }
+}
+
+/**
+ * Pure Stage 4 rules extracted for deterministic JVM/Robolectric unit testing.
+ */
+internal object SessionStage4Rules {
+    const val WAITING_RELOAD_LMS_MILLIS = 55_000L
+    const val WAITING_RELOAD_BBB_LOBBY_MILLIS = 90_000L
+    const val WAITING_SESSION_RENEW_MILLIS = 12 * 60_000L
+    const val MAX_WAITING_WITH_END_MILLIS = 90 * 60_000L
+    const val MAX_WAITING_NO_END_MILLIS = 60 * 60_000L
+    const val ECHO_GUARD_MILLIS = 8_000L
+
+    fun buildWaitingStatusLabel(waitedMinutes: Int): String =
+        "منتظر فعال شدن کلاس توسط استاد... (${waitedMinutes.coerceAtLeast(0)} دقیقه)"
+
+    fun buildWaitingStoppedMessage(waitedMinutes: Int): String =
+        "استاد پس از ${waitedMinutes.coerceAtLeast(0)} دقیقه وارد جلسه نشد؛ انتظار متوقف شد."
+
+    fun shouldStopWaiting(
+        waitingSinceMillis: Long,
+        nowMillis: Long,
+        endTimeMillis: Long,
+        serverNowMillis: Long
+    ): Boolean {
+        if (waitingSinceMillis <= 0L) return false
+        val waitedMillis = (nowMillis - waitingSinceMillis).coerceAtLeast(0L)
+        return if (endTimeMillis > 0L) {
+            waitedMillis >= MAX_WAITING_WITH_END_MILLIS || serverNowMillis >= endTimeMillis
+        } else {
+            waitedMillis >= MAX_WAITING_NO_END_MILLIS
+        }
+    }
+
+    fun waitingReloadIntervalMillis(isOnBbbUrl: Boolean): Long =
+        if (isOnBbbUrl) WAITING_RELOAD_BBB_LOBBY_MILLIS else WAITING_RELOAD_LMS_MILLIS
+
+    fun shouldReloadOnNewIntent(
+        currentClassId: String,
+        currentJoinUrl: String,
+        newClassId: String,
+        newJoinUrl: String,
+        isCurrentlyInsideBbb: Boolean
+    ): Boolean {
+        if (newJoinUrl.isBlank()) return false
+        if (newClassId == currentClassId) {
+            if (newJoinUrl == currentJoinUrl) return false
+            if (isCurrentlyInsideBbb) return false
+        }
+        return true
+    }
+
+    fun shouldAutoOpenChatPanel(
+        alreadyAutoOpenedOnce: Boolean,
+        chatInputVisible: Boolean,
+        chatSendInFlight: Boolean,
+        audioReadyForModalDismiss: Boolean,
+        needPanelForGreetingOrFarewell: Boolean
+    ): Boolean {
+        if (alreadyAutoOpenedOnce) return false
+        if (chatInputVisible || chatSendInFlight || !audioReadyForModalDismiss) return false
+        return needPanelForGreetingOrFarewell
+    }
+
+    fun isEchoMessage(
+        incomingText: String,
+        lastSentTextNorm: String,
+        lastSentAtMillis: Long,
+        nowMillis: Long
+    ): Boolean {
+        if (lastSentTextNorm.isBlank() || lastSentAtMillis <= 0L) return false
+        val elapsed = nowMillis - lastSentAtMillis
+        if (elapsed !in 0L..ECHO_GUARD_MILLIS) return false
+        return PersianTextUtils.normalizePersianForMatch(incomingText) == lastSentTextNorm
+    }
+
+    fun shouldFailOnSslError(errorUrl: String, mainUrl: String): Boolean {
+        if (errorUrl.isBlank()) return true
+        val mainHost = extractHostLower(mainUrl)
+        if (mainHost.isBlank()) return true
+        val errorHost = extractHostLower(errorUrl)
+        if (errorHost.isBlank()) return true
+        return errorHost == mainHost
+    }
+
+    fun extractHostLower(url: String): String = runCatching {
+        java.net.URI(url).host.orEmpty().trim().lowercase()
+    }.getOrDefault("")
 }

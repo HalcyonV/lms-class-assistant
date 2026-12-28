@@ -35,7 +35,8 @@ sealed class TwoSourceMergeResult {
         val failedSourceFa: String,
         val reasonFa: String,
         val isSessionExpired: Boolean = false,
-        val diagnostics: ScheduleMergeDiagnostics = ScheduleMergeDiagnostics()
+        val diagnostics: ScheduleMergeDiagnostics = ScheduleMergeDiagnostics(),
+        val diagnosticSummary: String = ""
     ) : TwoSourceMergeResult()
 }
 
@@ -69,20 +70,23 @@ object LmsScheduleMerger {
                 return TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "تقویم/امروز",
                     reasonFa = calendarResult.reasonFa,
-                    isSessionExpired = true
+                    isSessionExpired = true,
+                    diagnosticSummary = calendarResult.reasonFa
                 )
             }
             is CalendarParseResult.ParseError -> {
                 return TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "تقویم/امروز",
-                    reasonFa = calendarResult.messageFa
+                    reasonFa = calendarResult.messageFa,
+                    diagnosticSummary = calendarResult.diagnosticSummary
                 )
             }
             is CalendarParseResult.Success -> {
                 if (calendarResult.sessions.isEmpty()) {
                     return TwoSourceMergeResult.PartialFailure(
                         failedSourceFa = "تقویم/امروز",
-                        reasonFa = "صفحه تقویم/امروز خالی یا بدون جلسه معتبر بود؛ کش قبلی حفظ شد."
+                        reasonFa = "صفحه تقویم/امروز خالی یا بدون جلسه معتبر بود؛ کش قبلی حفظ شد.",
+                        diagnosticSummary = "calendar_sessions=0"
                     )
                 }
             }
@@ -93,46 +97,48 @@ object LmsScheduleMerger {
                 return TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "noderooms",
                     reasonFa = nodeRoomsResult.reasonFa,
-                    isSessionExpired = true
+                    isSessionExpired = true,
+                    diagnosticSummary = nodeRoomsResult.reasonFa
                 )
             }
             is NodeRoomsParseResult.ParseError -> {
                 return TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "noderooms",
-                    reasonFa = nodeRoomsResult.messageFa
+                    reasonFa = nodeRoomsResult.messageFa,
+                    diagnosticSummary = nodeRoomsResult.diagnosticSummary
                 )
             }
             is NodeRoomsParseResult.Success -> {
                 if (nodeRoomsResult.allSessions.isEmpty()) {
                     return TwoSourceMergeResult.PartialFailure(
                         failedSourceFa = "noderooms",
-                        reasonFa = "صفحه noderooms خالی یا بدون جلسه معتبر بود؛ کش قبلی حفظ شد."
+                        reasonFa = "صفحه noderooms خالی یا بدون جلسه معتبر بود؛ کش قبلی حفظ شد.",
+                        diagnosticSummary = "noderooms_sessions=0"
                     )
                 }
             }
         }
 
-        val todaySuccess = calendarResult as CalendarParseResult.Success
-        val nodeRoomsSuccess = nodeRoomsResult as NodeRoomsParseResult.Success
         val merged = mergeSessions(
-            todaySessions = todaySuccess.sessions,
-            nodeRoomSessions = nodeRoomsSuccess.allSessions
+            todaySessions = calendarResult.sessions,
+            nodeRoomSessions = nodeRoomsResult.allSessions
         )
 
         if (merged.sessions.isEmpty()) {
             return TwoSourceMergeResult.PartialFailure(
                 failedSourceFa = "ادغام دو منبع",
                 reasonFa = "پس از حذف لینک‌های نامعتبر/تست، جلسه معتبری باقی نماند؛ کش قبلی حفظ شد.",
-                diagnostics = merged.diagnostics
+                diagnostics = merged.diagnostics,
+                diagnosticSummary = "droppedInvalidOrTestRoom=${merged.diagnostics.droppedInvalidOrTestRoom}"
             )
         }
 
         return TwoSourceMergeResult.CompleteSuccess(
             sessions = merged.sessions,
-            regularNodeRoomsCount = nodeRoomsSuccess.regularSessions.size,
-            supplementaryNodeRoomsCount = nodeRoomsSuccess.supplementarySessions.size,
+            regularNodeRoomsCount = nodeRoomsResult.regularSessions.size,
+            supplementaryNodeRoomsCount = nodeRoomsResult.supplementarySessions.size,
             linklessNodeRoomSessions = merged.linklessNodeRoomSessions,
-            userDisplayName = todaySuccess.userDisplayName ?: nodeRoomsSuccess.userDisplayName,
+            userDisplayName = calendarResult.userDisplayName ?: nodeRoomsResult.userDisplayName,
             diagnostics = merged.diagnostics
         )
     }

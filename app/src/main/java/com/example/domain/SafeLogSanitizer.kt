@@ -69,7 +69,7 @@ object SafeLogSanitizer {
     ): String {
         val filtered = filterLogs(logs, filter)
         val raw = buildString {
-            appendLine("گزارش امن دستیار کلاس LMS (فیلتر: ${filter.labelFa})")
+            appendLine("گزارش امن نیمکت (فیلتر: ${filter.labelFa})")
             if (!diagnosticText.isNullOrBlank()) {
                 appendLine("---")
                 appendLine(diagnosticText.trim())

@@ -2,19 +2,23 @@ package com.example.ui
 
 import android.annotation.SuppressLint
 import android.view.ViewGroup
+import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,7 +27,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +54,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.domain.LmsUrlPolicy
+import com.example.network.LmsSessionClient
 import org.json.JSONTokener
 
 @Composable
@@ -62,17 +67,14 @@ fun LmsLoginDialog(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    NimkatAlertDialog(
+        title = "ورود به داشبورد LMS",
+        icon = Icons.Filled.Lock,
         onDismissRequest = onDismiss,
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("ورود به داشبورد LMS")
-            }
-        },
+        confirmText = "ورود",
+        onConfirm = { onSubmit(username, password) },
+        confirmEnabled = username.isNotBlank() && password.isNotEmpty(),
+        confirmModifier = Modifier.testTag("login_submit_button"),
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
@@ -85,6 +87,7 @@ fun LmsLoginDialog(
                     onValueChange = { username = it },
                     label = { Text("نام کاربری LMS") },
                     singleLine = true,
+                    shape = NimkatDialogDefaults.FieldShape,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("login_username_input")
@@ -94,6 +97,7 @@ fun LmsLoginDialog(
                     onValueChange = { password = it },
                     label = { Text("رمز عبور") },
                     singleLine = true,
+                    shape = NimkatDialogDefaults.FieldShape,
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
@@ -110,23 +114,14 @@ fun LmsLoginDialog(
                 )
                 TextButton(
                     onClick = onOpenWebViewLogin,
-                    modifier = Modifier.testTag("switch_to_webview_login_button")
+                    shape = NimkatDialogDefaults.ButtonShape,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("switch_to_webview_login_button")
                 ) {
                     Text("ورود از صفحه LMS")
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSubmit(username, password) },
-                enabled = username.isNotBlank() && password.isNotEmpty(),
-                modifier = Modifier.testTag("login_submit_button")
-            ) {
-                Text("ورود")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("انصراف") }
         }
     )
 }
@@ -157,6 +152,7 @@ fun WebViewLoginDialog(
                 JSONTokener(raw ?: "\"\"").nextValue() as? String
             }.getOrNull().orEmpty()
             if (unescaped.isNotBlank()) {
+                flushLoginCookiesSafely()
                 statusNote = "در حال تحلیل برنامه کلاس‌ها..."
                 onCalendarHtmlCaptured(unescaped)
             } else {
@@ -167,6 +163,7 @@ fun WebViewLoginDialog(
 
     DisposableEffect(Unit) {
         onDispose {
+            flushLoginCookiesSafely()
             destroyLoginWebViewSafely(webViewRef)
             webViewRef = null
         }
@@ -200,7 +197,8 @@ fun WebViewLoginDialog(
                             Column {
                                 Text(
                                     "ورود از صفحه LMS",
-                                    style = MaterialTheme.typography.titleSmall
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
@@ -240,6 +238,7 @@ fun WebViewLoginDialog(
                                             override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
                                                 val targetUrl = req?.url?.toString().orEmpty()
                                                 if (isSessionEntryUrl(targetUrl)) {
+                                                    flushLoginCookiesSafely()
                                                     onOpenSessionUrl(targetUrl)
                                                 } else if (LmsUrlPolicy.isOfficialLmsCredentialUrl(targetUrl)) {
                                                     view?.loadUrl(targetUrl)
@@ -249,6 +248,20 @@ fun WebViewLoginDialog(
                                                     v?.post { destroyLoginWebViewSafely(v) }
                                                 }
                                                 return true
+                                            }
+
+                                            override fun onReceivedSslError(
+                                                v: WebView?,
+                                                handler: SslErrorHandler?,
+                                                error: SslError?
+                                            ) {
+                                                handleLoginWebViewSslError(handler) { msg ->
+                                                    statusNote = msg
+                                                }
+                                                if (!cleanedUp) {
+                                                    cleanedUp = true
+                                                    v?.post { destroyLoginWebViewSafely(v) }
+                                                }
                                             }
 
                                             override fun onRenderProcessGone(v: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -278,6 +291,7 @@ fun WebViewLoginDialog(
                                 ): Boolean {
                                     val url = request?.url?.toString().orEmpty()
                                     if (isSessionEntryUrl(url)) {
+                                        flushLoginCookiesSafely()
                                         onOpenSessionUrl(url)
                                         return true
                                     }
@@ -286,10 +300,22 @@ fun WebViewLoginDialog(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     if (!url.isNullOrBlank()) currentUrl = url
+                                    flushLoginCookiesSafely()
                                     if (pendingAutoExtract && url?.contains("/pages/calendar") == true) {
                                         pendingAutoExtract = false
                                         statusNote = "صفحه تقویم بارگذاری شد؛ در حال خواندن جلسات..."
                                         view?.postDelayed({ extractHtmlNow(view) }, 600L)
+                                    }
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    pendingAutoExtract = false
+                                    handleLoginWebViewSslError(handler) { msg ->
+                                        statusNote = msg
                                     }
                                 }
 
@@ -310,18 +336,19 @@ fun WebViewLoginDialog(
                 )
 
                 Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 4.dp,
-                    shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = NimkatDialogDefaults.TonalElevation,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
                             text = statusNote,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Row(
@@ -334,7 +361,10 @@ fun WebViewLoginDialog(
                                     statusNote = "در حال باز کردن صفحه تقویم..."
                                     webViewRef?.loadUrl(LmsUrlPolicy.OFFICIAL_CALENDAR_URL)
                                 },
-                                modifier = Modifier.weight(1f)
+                                shape = NimkatDialogDefaults.ButtonShape,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                             ) {
                                 Text("رفتن به تقویم")
                             }
@@ -349,11 +379,13 @@ fun WebViewLoginDialog(
                                         wv.loadUrl(LmsUrlPolicy.OFFICIAL_CALENDAR_URL)
                                     }
                                 },
+                                shape = NimkatDialogDefaults.ButtonShape,
                                 modifier = Modifier
                                     .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .testTag("webview_extract_calendar_button")
                             ) {
-                                Text("استخراج برنامه")
+                                Text("استخراج برنامه", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -371,6 +403,31 @@ private fun destroyLoginWebViewSafely(wv: WebView?) {
         wv.webViewClient = WebViewClient()
         (wv.parent as? ViewGroup)?.removeView(wv)
         wv.destroy()
+    }
+}
+
+internal fun handleLoginWebViewSslError(
+    handler: SslErrorHandler?,
+    onSslErrorMessage: (String) -> Unit
+) {
+    // Strictly refuse invalid TLS certificates; never bypass SSL errors
+    handleLoginWebViewSslErrorAction(
+        onCancel = { handler?.cancel() },
+        onSslErrorMessage = onSslErrorMessage
+    )
+}
+
+internal fun handleLoginWebViewSslErrorAction(
+    onCancel: () -> Unit,
+    onSslErrorMessage: (String) -> Unit
+) {
+    onCancel()
+    onSslErrorMessage(LmsSessionClient.SSL_ERROR_MESSAGE_FA)
+}
+
+internal fun flushLoginCookiesSafely() {
+    runCatching {
+        CookieManager.getInstance().flush()
     }
 }
 

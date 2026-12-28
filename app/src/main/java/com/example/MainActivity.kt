@@ -1,11 +1,13 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -99,13 +101,30 @@ class MainActivity : ComponentActivity() {
                     LmsAssistantRoot(
                         viewModel = viewModel,
                         onRequestNotificationPermission = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            }
+                            launchPostNotificationsIfNeeded(notificationLauncher::launch)
                         }
                     )
                 }
             }
+        }
+    }
+
+    @SuppressLint("ObsoleteSdkInt")
+    private fun launchPostNotificationsIfNeeded(launch: (String) -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+}
+
+private fun buildAppNotificationSettingsIntent(context: Context): Intent {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = "package:${context.packageName}".toUri()
         }
     }
 }
@@ -133,7 +152,7 @@ private fun LmsAssistantRoot(
     val openExactAlarmSettings: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                data = Uri.parse("package:${context.packageName}")
+                data = "package:${context.packageName}".toUri()
             }
             runCatching { context.startActivity(intent) }
         }
@@ -145,28 +164,19 @@ private fun LmsAssistantRoot(
     val openFullScreenIntentSettings: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
-                data = Uri.parse("package:${context.packageName}")
+                data = "package:${context.packageName}".toUri()
             }
             val opened = runCatching { context.startActivity(intent) }.isSuccess
             if (!opened) {
-                val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                }
-                runCatching { context.startActivity(fallback) }
+                runCatching { context.startActivity(buildAppNotificationSettingsIntent(context)) }
             }
         } else {
-            val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            }
-            runCatching { context.startActivity(fallback) }
+            runCatching { context.startActivity(buildAppNotificationSettingsIntent(context)) }
         }
     }
 
     val openNotificationSettings: () -> Unit = {
-        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        }
-        val opened = runCatching { context.startActivity(intent) }.isSuccess
+        val opened = runCatching { context.startActivity(buildAppNotificationSettingsIntent(context)) }.isSuccess
         if (!opened) {
             onRequestNotificationPermission()
         }
@@ -180,7 +190,9 @@ private fun LmsAssistantRoot(
     val wakeTestSnapshot by viewModel.wakeTestSnapshot.collectAsStateWithLifecycle()
     val bedtimeReadiness by viewModel.bedtimeReadiness.collectAsStateWithLifecycle()
     val hasCredentials by viewModel.hasCredentials.collectAsStateWithLifecycle()
+    val hasActiveSession by viewModel.hasActiveSession.collectAsStateWithLifecycle()
     val maskedUsername by viewModel.maskedUsername.collectAsStateWithLifecycle()
+    val displayUserName by viewModel.displayUserName.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val showLoginDialog by viewModel.showLoginDialog.collectAsStateWithLifecycle()
     val showWebViewLogin by viewModel.showWebViewLogin.collectAsStateWithLifecycle()
@@ -349,8 +361,8 @@ private fun LmsAssistantRoot(
                                     sessions = liveSessions,
                                     settings = settings,
                                     schedulerSnapshot = schedulerSnapshot,
-                                    hasCredentials = hasCredentials,
-                                    maskedUsername = maskedUsername,
+                                    hasActiveSession = hasActiveSession,
+                                    maskedUsername = displayUserName,
                                     syncState = syncState,
                                     onLoginClick = viewModel::openLoginDialog,
                                     onWebViewLoginClick = viewModel::openWebViewLogin,
@@ -388,7 +400,8 @@ private fun LmsAssistantRoot(
                                     settings = settings,
                                     schedulerSnapshot = schedulerSnapshot,
                                     hasCredentials = hasCredentials,
-                                    maskedUsername = maskedUsername,
+                                    hasActiveSession = hasActiveSession,
+                                    maskedUsername = displayUserName ?: maskedUsername,
                                     onOperationModeChange = viewModel::setOperationMode,
                                     onGreetingChange = viewModel::setGreetingEnabled,
                                     onJoinAudioChange = viewModel::setJoinAudioEnabled,
@@ -427,7 +440,15 @@ private fun LmsAssistantRoot(
                                             }
                                         }
                                     },
-                                    onConfirmBeforeQuickCommentChange = viewModel::setConfirmBeforeQuickComment
+                                    onConfirmBeforeQuickCommentChange = viewModel::setConfirmBeforeQuickComment,
+                                    onGreetingModeChange = viewModel::setGreetingMode,
+                                    onGreetingMessageSave = viewModel::setGreetingMessageText,
+                                    onGreetingAutoWindowChange = viewModel::setGreetingAutoWindowMinutes,
+                                    onGreetingLateModeChange = viewModel::setGreetingLateMode,
+                                    onGreetingResetDefaults = viewModel::resetGreetingSettings,
+                                    onFarewellModeChange = viewModel::setFarewellMode,
+                                    onFarewellSettingsSave = viewModel::setFarewellSettings,
+                                    onFarewellResetDefaults = viewModel::resetFarewellSettings
                                 )
                             }
                         }

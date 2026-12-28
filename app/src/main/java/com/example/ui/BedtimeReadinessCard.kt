@@ -12,11 +12,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.Notifications
@@ -148,7 +148,7 @@ private fun ReadinessItemRow(
     val statusIcon = when (item.status) {
         ReadinessStatus.READY -> Icons.Filled.CheckCircle
         ReadinessStatus.MISSING -> Icons.Filled.ErrorOutline
-        ReadinessStatus.UNKNOWN -> Icons.Filled.HelpOutline
+        ReadinessStatus.UNKNOWN -> Icons.AutoMirrored.Filled.HelpOutline
     }
     val itemIcon = when (item.id) {
         ReadinessItemId.LMS_LOGIN -> Icons.Filled.Lock

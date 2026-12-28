@@ -12,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -28,7 +30,9 @@ import com.example.domain.LogCategory
 import com.example.domain.OngoingSessionPolicy
 import com.example.domain.ScheduledAlarmEntry
 import com.example.domain.SchedulerSnapshot
+import com.example.domain.ServerClock
 import com.example.domain.SessionStatus
+import com.example.domain.UserAttendanceStatus
 import com.example.service.ClassAssistantService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +47,8 @@ data class ScheduleSummary(
     val scheduledCount: Int,
     val exactCount: Int,
     val inexactCount: Int,
-    val exactPermissionMissing: Boolean
+    val exactPermissionMissing: Boolean,
+    val skipReasons: Map<String, Int> = emptyMap()
 )
 
 enum class WakeTestStatus {
@@ -71,6 +76,9 @@ object ClassScheduler {
     const val EXTRA_END_TIME = "extra_end_time"
     const val EXTRA_MANUAL_MODE = "extra_manual_mode"
     const val EXTRA_LATE_JOIN = "extra_late_join"
+    const val EXTRA_SOURCE_DATE_LABEL = "extra_source_date_label"
+    const val EXTRA_USER_DISPLAY_NAME = "extra_user_display_name"
+    const val EXTRA_TRIGGERED_BY_AUTO_JOIN = "extra_triggered_by_auto_join"
     const val PRE_JOIN_LEAD_MINUTES = 3
     const val PRE_JOIN_LEAD_MILLIS = PRE_JOIN_LEAD_MINUTES * 60_000L
     const val LATE_JOIN_GRACE_MILLIS = 10 * 60_000L
@@ -93,22 +101,84 @@ object ClassScheduler {
      * Strictly prevents already-started / past classes (beyond [lateGraceMillis]) from firing immediately
      * when the calendar is synced, after reboot, or after app updates.
      */
+    fun evaluateScheduleSkipReason(
+        session: ClassSession,
+        nowMillis: Long,
+        lateGraceMillis: Long = LATE_JOIN_GRACE_MILLIS
+    ): String? = when {
+        session.isDryRun -> "dry_run"
+        !session.autoJoinEnabled -> "auto_join_disabled"
+        session.endedByInstructor -> "ended_by_instructor"
+        session.status == SessionStatus.COMPLETED || session.status == SessionStatus.CANCELLED -> "completed_or_cancelled"
+        session.status == SessionStatus.ACTIVE_LISTENING || session.userStatus == UserAttendanceStatus.ACTIVE_LISTENING -> "active_listening"
+        session.status == SessionStatus.JOINING || session.userStatus == UserAttendanceStatus.JOINING -> "joining"
+        session.userStatus == UserAttendanceStatus.LEFT_BY_USER -> "left_by_user"
+        session.endTimeMillis > 0L && session.endTimeMillis <= nowMillis -> "ended_by_time"
+        session.startTimeMillis <= 0L -> "missing_start_time"
+        session.startTimeMillis + lateGraceMillis <= nowMillis -> "past_grace_window"
+        else -> null
+    }
+
+    /**
+     * Converts a server-time alarm timestamp to device-clock epoch ONCE using [serverOffsetMillis]
+     * (`deviceTrigger = serverTrigger - serverOffsetMillis`), floored at `deviceNowMillis + 5s`.
+     */
+    fun convertServerTriggerToDeviceMillis(
+        serverTriggerMillis: Long,
+        serverOffsetMillis: Long,
+        deviceNowMillis: Long
+    ): Long = (serverTriggerMillis - serverOffsetMillis).coerceAtLeast(deviceNowMillis + 5_000L)
+
+    sealed class AlarmFireGuardResult {
+        data object Proceed : AlarmFireGuardResult()
+        data class Skip(val reasonFa: String) : AlarmFireGuardResult()
+    }
+
+    fun evaluateAlarmFireGuard(
+        classId: String,
+        startTimeMillis: Long,
+        endTimeMillis: Long,
+        isServiceRunning: Boolean,
+        serverNowMillis: Long,
+        earlyWindowMillis: Long = OngoingSessionPolicy.AUTO_JOIN_EARLY_WINDOW_MILLIS,
+        globalAutoJoinEnabled: Boolean = true,
+        sessionAutoJoinEnabled: Boolean = true,
+        userStatus: UserAttendanceStatus = UserAttendanceStatus.IDLE
+    ): AlarmFireGuardResult {
+        if (classId == WAKE_TEST_CLASS_ID) return AlarmFireGuardResult.Proceed
+        if (!globalAutoJoinEnabled) {
+            return AlarmFireGuardResult.Skip("ورود خودکار در تنظیمات خاموش است؛ آلارم نادیده گرفته شد.")
+        }
+        if (!sessionAutoJoinEnabled) {
+            return AlarmFireGuardResult.Skip("ورود خودکار برای این کلاس خاموش است؛ آلارم نادیده گرفته شد.")
+        }
+        if (userStatus == UserAttendanceStatus.LEFT_BY_USER) {
+            return AlarmFireGuardResult.Skip("کاربر قبلاً از این کلاس خارج شده است؛ آلارم دوباره فعال نشد.")
+        }
+        if (isServiceRunning) {
+            return AlarmFireGuardResult.Skip("جلسه دیگری در حال اجرا است؛ آلارم تکراری نادیده گرفته شد.")
+        }
+        val effectiveEnd = when {
+            endTimeMillis > 0L -> endTimeMillis
+            startTimeMillis > 0L -> startTimeMillis + OngoingSessionPolicy.DEFAULT_UNKNOWN_DURATION_MILLIS
+            else -> 0L
+        }
+        if (effectiveEnd > 0L && serverNowMillis >= effectiveEnd) {
+            return AlarmFireGuardResult.Skip("زمان کلاس به پایان رسیده است؛ آلارم قدیمی نادیده گرفته شد.")
+        }
+        if (startTimeMillis > 0L && startTimeMillis - serverNowMillis > earlyWindowMillis) {
+            return AlarmFireGuardResult.Skip("آلارم بیش از ۳۰ دقیقه زودتر از شروع کلاس دریافت شد و نادیده گرفته شد.")
+        }
+        return AlarmFireGuardResult.Proceed
+    }
+
     fun computeAlarmTriggerMillis(
         session: ClassSession,
         nowMillis: Long,
         preJoinLeadMillis: Long = PRE_JOIN_LEAD_MILLIS,
         lateGraceMillis: Long = LATE_JOIN_GRACE_MILLIS
     ): Long? {
-        if (session.isDryRun || !session.autoJoinEnabled) return null
-        if (session.endedByInstructor ||
-            session.status == SessionStatus.COMPLETED ||
-            session.status == SessionStatus.CANCELLED ||
-            session.userStatus == com.example.domain.UserAttendanceStatus.LEFT_BY_USER
-        ) return null
-        if (session.endTimeMillis > 0L && session.endTimeMillis <= nowMillis) return null
-        if (session.startTimeMillis <= 0L) return null
-        // Past class (already started more than lateGraceMillis ago): never trigger an immediate surprise alarm!
-        if (session.startTimeMillis + lateGraceMillis <= nowMillis) return null
+        if (evaluateScheduleSkipReason(session, nowMillis, lateGraceMillis) != null) return null
 
         val idealTrigger = session.startTimeMillis - preJoinLeadMillis
         return if (idealTrigger > nowMillis) idealTrigger else nowMillis + 5_000L
@@ -126,7 +196,7 @@ object ClassScheduler {
         return raw
     }
 
-    internal fun buildAlarmDataUri(classId: String): Uri = Uri.parse("uilms://alarm/$classId")
+    internal fun buildAlarmDataUri(classId: String): Uri = "uilms://alarm/$classId".toUri()
 
     private val _snapshotFlow = MutableStateFlow(SchedulerSnapshot())
     val snapshotFlow: StateFlow<SchedulerSnapshot> = _snapshotFlow.asStateFlow()
@@ -273,26 +343,47 @@ object ClassScheduler {
         context: Context,
         sessions: List<ClassSession>,
         autoJoinEnabled: Boolean,
-        enqueueBackupWorker: Boolean = true
+        enqueueBackupWorker: Boolean = true,
+        serverClock: ServerClock? = null,
+        deviceNowMillis: Long = System.currentTimeMillis()
     ): ScheduleSummary {
         cancelAllAlarms(context)
         val useExact = canScheduleExactAlarms(context)
         if (!autoJoinEnabled) {
             refreshSnapshot(context, autoJoinEnabled = false)
-            return ScheduleSummary(0, 0, 0, exactPermissionMissing = !useExact)
+            return ScheduleSummary(
+                scheduledCount = 0,
+                exactCount = 0,
+                inexactCount = 0,
+                exactPermissionMissing = !useExact,
+                skipReasons = if (sessions.isEmpty()) emptyMap() else mapOf("global_auto_join_disabled" to sessions.size)
+            )
         }
 
-        val now = System.currentTimeMillis()
+        // Convert server clock to device clock ONCE for AlarmManager triggers
+        val serverOffsetMillis = serverClock?.currentOffsetMillis() ?: 0L
+        val serverNowMillis = deviceNowMillis + serverOffsetMillis
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val savedIds = mutableSetOf<String>()
         val encodedEntries = mutableSetOf<String>()
         val entryMap = LinkedHashMap<String, ScheduledAlarmEntry>()
+        val skipReasons = LinkedHashMap<String, Int>()
         var exactCount = 0
         var inexactCount = 0
 
         for (session in sessions) {
-            val triggerAt = computeAlarmTriggerMillis(session, now) ?: continue
-            val isLate = OngoingSessionPolicy.isLateJoin(session.startTimeMillis, triggerAt)
+            val skipReason = evaluateScheduleSkipReason(session, serverNowMillis)
+            if (skipReason != null) {
+                skipReasons[skipReason] = (skipReasons[skipReason] ?: 0) + 1
+                continue
+            }
+            val serverTriggerAt = computeAlarmTriggerMillis(session, serverNowMillis) ?: continue
+            val deviceTriggerAt = convertServerTriggerToDeviceMillis(
+                serverTriggerMillis = serverTriggerAt,
+                serverOffsetMillis = serverOffsetMillis,
+                deviceNowMillis = deviceNowMillis
+            )
+            val isLate = OngoingSessionPolicy.isLateJoin(session.startTimeMillis, serverTriggerAt)
             val intent = Intent(context, ClassAlarmReceiver::class.java).apply {
                 data = buildAlarmDataUri(session.id)
                 putExtra(EXTRA_CLASS_ID, session.id)
@@ -301,6 +392,8 @@ object ClassScheduler {
                 putExtra(EXTRA_START_TIME, session.startTimeMillis)
                 putExtra(EXTRA_END_TIME, session.endTimeMillis)
                 putExtra(EXTRA_LATE_JOIN, isLate)
+                putExtra(EXTRA_SOURCE_DATE_LABEL, session.sourceDateLabel)
+                putExtra(EXTRA_TRIGGERED_BY_AUTO_JOIN, true)
             }
             val requestCode = stableRequestCode(session.id)
             val pi = PendingIntent.getBroadcast(
@@ -312,25 +405,24 @@ object ClassScheduler {
             val scheduledExact = scheduleExactOrAlarmClock(
                 context = context,
                 am = am,
-                triggerAt = triggerAt,
+                triggerAt = deviceTriggerAt,
                 operation = pi,
                 useExact = useExact
             )
             if (scheduledExact) exactCount++ else inexactCount++
             savedIds.add(session.id)
-            encodedEntries.add("${session.id}|$triggerAt|$scheduledExact")
+            encodedEntries.add("${session.id}|$deviceTriggerAt|$scheduledExact")
             entryMap[session.id] = ScheduledAlarmEntry(
                 classId = session.id,
-                triggerAtMillis = triggerAt,
+                triggerAtMillis = deviceTriggerAt,
                 isExact = scheduledExact
             )
         }
 
-        context.getSharedPreferences(PREFS_ALARM_IDS, Context.MODE_PRIVATE)
-            .edit()
-            .putStringSet(KEY_IDS, savedIds)
-            .putStringSet(KEY_ENTRIES, encodedEntries)
-            .apply()
+        context.getSharedPreferences(PREFS_ALARM_IDS, Context.MODE_PRIVATE).edit {
+            putStringSet(KEY_IDS, savedIds)
+            putStringSet(KEY_ENTRIES, encodedEntries)
+        }
 
         _snapshotFlow.value = SchedulerSnapshot(
             entries = entryMap,
@@ -339,7 +431,7 @@ object ClassScheduler {
             batteryUnrestricted = isBatteryUnrestricted(context),
             fullScreenIntentGranted = canUseFullScreenIntent(context),
             autoJoinEnabled = true,
-            lastUpdatedMillis = System.currentTimeMillis()
+            lastUpdatedMillis = deviceNowMillis
         )
 
         if (enqueueBackupWorker) {
@@ -349,7 +441,8 @@ object ClassScheduler {
             scheduledCount = exactCount + inexactCount,
             exactCount = exactCount,
             inexactCount = inexactCount,
-            exactPermissionMissing = !useExact
+            exactPermissionMissing = !useExact,
+            skipReasons = skipReasons
         )
     }
 
@@ -389,7 +482,10 @@ object ClassScheduler {
                 pi.cancel()
             }
         }
-        prefs.edit().remove(KEY_IDS).remove(KEY_ENTRIES).apply()
+        prefs.edit {
+            remove(KEY_IDS)
+            remove(KEY_ENTRIES)
+        }
         _snapshotFlow.value = _snapshotFlow.value.copy(
             entries = emptyMap(),
             lastUpdatedMillis = System.currentTimeMillis()
@@ -440,6 +536,7 @@ object ClassScheduler {
             putExtra(EXTRA_END_TIME, 0L)
             putExtra(EXTRA_MANUAL_MODE, false)
             putExtra(EXTRA_LATE_JOIN, false)
+            putExtra(EXTRA_TRIGGERED_BY_AUTO_JOIN, true)
         }
         val pi = PendingIntent.getBroadcast(
             context,
@@ -551,14 +648,13 @@ object ClassScheduler {
     }
 
     private fun persistWakeTestSnapshot(context: Context, snapshot: WakeTestSnapshot): WakeTestSnapshot {
-        context.getSharedPreferences(PREFS_WAKE_TEST, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_WT_STATUS, snapshot.status.name)
-            .putLong(KEY_WT_TRIGGER_AT, snapshot.triggerAtMillis)
-            .putBoolean(KEY_WT_EXACT, snapshot.isExact)
-            .putString(KEY_WT_DETAIL, snapshot.detailFa)
-            .putLong(KEY_WT_UPDATED_AT, snapshot.updatedAtMillis)
-            .apply()
+        context.getSharedPreferences(PREFS_WAKE_TEST, Context.MODE_PRIVATE).edit {
+            putString(KEY_WT_STATUS, snapshot.status.name)
+            putLong(KEY_WT_TRIGGER_AT, snapshot.triggerAtMillis)
+            putBoolean(KEY_WT_EXACT, snapshot.isExact)
+            putString(KEY_WT_DETAIL, snapshot.detailFa)
+            putLong(KEY_WT_UPDATED_AT, snapshot.updatedAtMillis)
+        }
         _wakeTestFlow.value = snapshot
         return snapshot
     }
@@ -573,7 +669,36 @@ class ClassAlarmReceiver : BroadcastReceiver() {
         val endTime = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         val isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
         val isLateJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_LATE_JOIN, false)
+        val sourceDateLabel = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
+        val userDisplayName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME).orEmpty()
+        val triggeredByAutoJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, true)
         val isWakeTest = (classId == ClassScheduler.WAKE_TEST_CLASS_ID)
+
+        val appForGuard = context.applicationContext as? LmsAssistantApp
+        val serverNowMillis = appForGuard?.container?.lmsClient?.serverClock?.adjustedNowMillis()
+            ?: System.currentTimeMillis()
+        val guard = ClassScheduler.evaluateAlarmFireGuard(
+            classId = classId,
+            startTimeMillis = startTime,
+            endTimeMillis = endTime,
+            isServiceRunning = ClassAssistantService.activeState.value.isRunning,
+            serverNowMillis = serverNowMillis
+        )
+        if (guard is ClassScheduler.AlarmFireGuardResult.Skip) {
+            val pending = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    appForGuard?.container?.repository?.log(
+                        LogCategory.SCHEDULE,
+                        guard.reasonFa,
+                        classTitle = classTitle
+                    )
+                } finally {
+                    pending.finish()
+                }
+            }
+            return
+        }
 
         // Hold a brief CPU wake lock during handoff so the sleeping device finishes starting the service
         val wakeLock = runCatching {
@@ -583,6 +708,88 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                 acquire(15_000L)
             }
         }.getOrNull()
+
+        if (!isWakeTest && appForGuard != null) {
+            val pending = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val settings = appForGuard.container.settingsStore.getCurrent()
+                    val persistedSession = appForGuard.container.repository.getSessionById(classId)
+                    val refreshedNow = appForGuard.container.lmsClient.serverClock.adjustedNowMillis()
+                    val freshGuard = ClassScheduler.evaluateAlarmFireGuard(
+                        classId = classId,
+                        startTimeMillis = persistedSession?.startTimeMillis?.takeIf { it > 0L } ?: startTime,
+                        endTimeMillis = persistedSession?.endTimeMillis?.takeIf { it > 0L } ?: endTime,
+                        isServiceRunning = ClassAssistantService.activeState.value.isRunning,
+                        serverNowMillis = refreshedNow,
+                        globalAutoJoinEnabled = settings.autoJoinEnabled,
+                        sessionAutoJoinEnabled = persistedSession?.autoJoinEnabled ?: true,
+                        userStatus = persistedSession?.userStatus ?: UserAttendanceStatus.IDLE
+                    )
+                    if (freshGuard is ClassScheduler.AlarmFireGuardResult.Skip) {
+                        appForGuard.container.repository.log(
+                            LogCategory.SCHEDULE,
+                            freshGuard.reasonFa,
+                            classTitle = classTitle
+                        )
+                        return@launch
+                    }
+                    val serviceIntent = Intent(context, ClassAssistantService::class.java).apply {
+                        action = ClassAssistantService.ACTION_START_SESSION
+                        putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
+                        putExtra(ClassScheduler.EXTRA_CLASS_TITLE, classTitle)
+                        putExtra(ClassScheduler.EXTRA_JOIN_URL, persistedSession?.joinUrl?.takeIf { it.isNotBlank() } ?: joinUrl)
+                        putExtra(ClassScheduler.EXTRA_START_TIME, persistedSession?.startTimeMillis?.takeIf { it > 0L } ?: startTime)
+                        putExtra(ClassScheduler.EXTRA_END_TIME, persistedSession?.endTimeMillis?.takeIf { it > 0L } ?: endTime)
+                        putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
+                        putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
+                        putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
+                        putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
+                        putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
+                    }
+                    ContextCompat.startForegroundService(context, serviceIntent)
+                } catch (e: Exception) {
+                    val errDetail = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}"
+                    appForGuard.container.repository.updateSessionStatus(classId, SessionStatus.ERROR)
+                    appForGuard.container.repository.log(
+                        LogCategory.ERROR,
+                        "شروع سرویس پیش‌زمینه در زمان آلارم ناموفق بود ($errDetail). اعلان فوری و کار جایگزین فعال شد.",
+                        classTitle = classTitle
+                    )
+                    ClassAssistantService.postHighPrioritySessionAlert(
+                        context = context,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTimeMillis = startTime,
+                        endTimeMillis = endTime,
+                        isManualMode = isManualMode,
+                        messageText = "زمان کلاس فرا رسیده ولی شروع خودکار مسدود شد — برای ورود لمس کنید.",
+                        isLateJoin = isLateJoin,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = triggeredByAutoJoin
+                    )
+                    enqueueAlarmFallbackWork(
+                        context = context,
+                        classId = classId,
+                        classTitle = classTitle,
+                        joinUrl = joinUrl,
+                        startTime = startTime,
+                        endTime = endTime,
+                        reason = errDetail,
+                        isLateJoin = isLateJoin,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = triggeredByAutoJoin
+                    )
+                } finally {
+                    wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+                    pending.finish()
+                }
+            }
+            return
+        }
 
         if (isWakeTest) {
             ClassScheduler.recordWakeTestOutcome(
@@ -601,6 +808,9 @@ class ClassAlarmReceiver : BroadcastReceiver() {
             putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
             putExtra(ClassScheduler.EXTRA_MANUAL_MODE, isManualMode)
             putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin && !isWakeTest)
+            putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
+            putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
+            putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
         }
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
@@ -656,7 +866,10 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                         endTimeMillis = endTime,
                         isManualMode = isManualMode,
                         messageText = "زمان کلاس فرا رسیده ولی شروع خودکار مسدود شد — برای ورود لمس کنید.",
-                        isLateJoin = isLateJoin && !isWakeTest
+                        isLateJoin = isLateJoin && !isWakeTest,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = triggeredByAutoJoin
                     )
                     enqueueAlarmFallbackWork(
                         context = context,
@@ -666,7 +879,10 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                         startTime = startTime,
                         endTime = endTime,
                         reason = errDetail,
-                        isLateJoin = isLateJoin && !isWakeTest
+                        isLateJoin = isLateJoin && !isWakeTest,
+                        sourceDateLabel = sourceDateLabel,
+                        userDisplayName = userDisplayName,
+                        triggeredByAutoJoin = triggeredByAutoJoin
                     )
                 } finally {
                     wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
@@ -684,7 +900,10 @@ class ClassAlarmReceiver : BroadcastReceiver() {
         startTime: Long,
         endTime: Long,
         reason: String,
-        isLateJoin: Boolean = false
+        isLateJoin: Boolean = false,
+        sourceDateLabel: String = "",
+        userDisplayName: String = "",
+        triggeredByAutoJoin: Boolean = true
     ) {
         runCatching {
             val input = Data.Builder()
@@ -694,6 +913,9 @@ class ClassAlarmReceiver : BroadcastReceiver() {
                 .putLong(ClassScheduler.EXTRA_START_TIME, startTime)
                 .putLong(ClassScheduler.EXTRA_END_TIME, endTime)
                 .putBoolean(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
+                .putString(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
+                .putString(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
+                .putBoolean(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
                 .putString(AlarmFallbackWorker.KEY_REASON, reason)
                 .build()
             val req = OneTimeWorkRequestBuilder<AlarmFallbackWorker>()
@@ -716,9 +938,39 @@ class AlarmFallbackWorker(
         val startTime = inputData.getLong(ClassScheduler.EXTRA_START_TIME, 0L)
         val endTime = inputData.getLong(ClassScheduler.EXTRA_END_TIME, 0L)
         val isLateJoin = inputData.getBoolean(ClassScheduler.EXTRA_LATE_JOIN, false)
+        val sourceDateLabel = inputData.getString(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
+        val userDisplayName = inputData.getString(ClassScheduler.EXTRA_USER_DISPLAY_NAME).orEmpty()
+        val triggeredByAutoJoin = inputData.getBoolean(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, true)
         val reason = inputData.getString(KEY_REASON).orEmpty()
 
         val app = applicationContext as? LmsAssistantApp
+        val settings = app?.container?.settingsStore?.getCurrent()
+        val persistedSession = if (classId == ClassScheduler.WAKE_TEST_CLASS_ID) {
+            null
+        } else {
+            app?.container?.repository?.getSessionById(classId)
+        }
+        val serverNowMillis = app?.container?.lmsClient?.serverClock?.adjustedNowMillis()
+            ?: System.currentTimeMillis()
+        val guard = ClassScheduler.evaluateAlarmFireGuard(
+            classId = classId,
+            startTimeMillis = persistedSession?.startTimeMillis?.takeIf { it > 0L } ?: startTime,
+            endTimeMillis = persistedSession?.endTimeMillis?.takeIf { it > 0L } ?: endTime,
+            isServiceRunning = ClassAssistantService.activeState.value.isRunning,
+            serverNowMillis = serverNowMillis,
+            globalAutoJoinEnabled = settings?.autoJoinEnabled ?: true,
+            sessionAutoJoinEnabled = persistedSession?.autoJoinEnabled ?: true,
+            userStatus = persistedSession?.userStatus ?: UserAttendanceStatus.IDLE
+        )
+        if (guard is ClassScheduler.AlarmFireGuardResult.Skip) {
+            app?.container?.repository?.log(
+                LogCategory.SCHEDULE,
+                guard.reasonFa,
+                classTitle = classTitle
+            )
+            return Result.success()
+        }
+
         val serviceIntent = Intent(applicationContext, ClassAssistantService::class.java).apply {
             action = ClassAssistantService.ACTION_START_SESSION
             putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
@@ -727,6 +979,9 @@ class AlarmFallbackWorker(
             putExtra(ClassScheduler.EXTRA_START_TIME, startTime)
             putExtra(ClassScheduler.EXTRA_END_TIME, endTime)
             putExtra(ClassScheduler.EXTRA_LATE_JOIN, isLateJoin)
+            putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
+            putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
+            putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
         }
         return try {
             ContextCompat.startForegroundService(applicationContext, serviceIntent)
@@ -751,7 +1006,10 @@ class AlarmFallbackWorker(
                 endTimeMillis = endTime,
                 isManualMode = false,
                 messageText = "شروع خودکار مسدود شد؛ برای ورود به کلاس روی این اعلان بزنید.",
-                isLateJoin = isLateJoin
+                isLateJoin = isLateJoin,
+                sourceDateLabel = sourceDateLabel,
+                userDisplayName = userDisplayName,
+                triggeredByAutoJoin = triggeredByAutoJoin
             )
             Result.success()
         }
@@ -765,13 +1023,15 @@ class AlarmFallbackWorker(
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        val supported = setOf(
-            Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED,
-            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
-            Intent.ACTION_TIME_CHANGED,
-            Intent.ACTION_TIMEZONE_CHANGED
-        )
+        val supported = buildSet {
+            add(Intent.ACTION_BOOT_COMPLETED)
+            add(Intent.ACTION_MY_PACKAGE_REPLACED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)
+            }
+            add(Intent.ACTION_TIME_CHANGED)
+            add(Intent.ACTION_TIMEZONE_CHANGED)
+        }
         if (action !in supported) return
         val pending = goAsync()
         val app = context.applicationContext as? LmsAssistantApp
@@ -779,7 +1039,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
             pending.finish()
             return
         }
-        app.rescheduleFromStorage {
+        val clockChanged = action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED
+        if (clockChanged) {
+            app.container.lmsClient.serverClock.resetToDeviceClock()
+        }
+        app.rescheduleFromStorage(resetServerClock = clockChanged) {
             pending.finish()
         }
     }
@@ -794,22 +1058,20 @@ class ScheduleSyncWorker(
         val settings = app.container.settingsStore.getCurrent()
         if (!settings.autoJoinEnabled) return Result.success()
 
-        val sessions = app.container.repository.getLiveSessions()
-        ClassScheduler.scheduleAllUpcoming(
-            applicationContext,
-            sessions,
-            settings.autoJoinEnabled,
-            enqueueBackupWorker = false
-        )
-
-        if (app.container.credentialVault.hasCredentials()) {
-            val result = app.container.syncScheduleSilently()
-            if (!result) {
-                app.container.repository.log(
-                    LogCategory.SCHEDULE,
-                    "بررسی پس‌زمینه برنامه نیاز به ورود دستی یا شبکه دارد."
-                )
-            }
+        val synced = if (app.container.credentialVault.hasCredentials()) {
+            app.container.syncScheduleSilently()
+        } else {
+            false
+        }
+        if (!synced) {
+            val cachedSessions = app.container.repository.getLiveSessions()
+            ClassScheduler.scheduleAllUpcoming(
+                context = applicationContext,
+                sessions = cachedSessions,
+                autoJoinEnabled = settings.autoJoinEnabled,
+                enqueueBackupWorker = false,
+                serverClock = app.container.lmsClient.serverClock
+            )
         }
         return Result.success()
     }

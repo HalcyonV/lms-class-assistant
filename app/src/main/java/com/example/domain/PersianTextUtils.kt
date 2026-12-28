@@ -45,27 +45,89 @@ object PersianTextUtils {
         return sb.toString()
     }
 
+    fun isBidiControl(codePoint: Int): Boolean = when (codePoint) {
+        0x061C, // ALM (Arabic Letter Mark)
+        0x200E, // LRM
+        0x200F, // RLM
+        0xFEFF, // BOM / ZWNBSP
+        0x00AD, // Soft hyphen
+        in 0x202A..0x202E, // LRE, RLE, PDF, LRO, RLO
+        in 0x2066..0x2069  // LRI, RLI, FSI, PDI
+        -> true
+        else -> false
+    }
+
+    fun isEmojiCodePoint(codePoint: Int): Boolean = when {
+        codePoint in 0x1F000..0x1FAFF -> true // Emoticons, pictographs, flags, supplemental symbols
+        codePoint in 0x1F3FB..0x1F3FF -> true // Skin-tone modifiers
+        codePoint in 0x2600..0x27BF -> true   // Misc symbols & dingbats
+        codePoint in 0x2300..0x23FF -> true   // Misc technical emoji (clock, hourglass, etc.)
+        codePoint in 0x2B00..0x2BFF -> true   // Misc arrows/stars/squares
+        codePoint == 0xFE0E || codePoint == 0xFE0F -> true // Variation selectors
+        codePoint == 0x200D -> true           // ZWJ
+        codePoint == 0x20E3 -> true           // Combining enclosing keycap
+        codePoint in 0xE0020..0xE007F -> true // Emoji tag sequence characters
+        codePoint > 0xFFFF && Character.getType(codePoint) == Character.OTHER_SYMBOL.toInt() -> true
+        else -> false
+    }
+
     /**
-     * Normalizes Persian/Arabic letter variants (Yeh/Kaf), ZWNJ, diacritics, and repeated spaces.
+     * Strips Bidi directional control characters and emoji/pictograph sequences
+     * (including skin-tone modifiers, variation selectors, ZWJ, and keycaps).
+     */
+    fun stripBidiAndEmoji(input: String): String {
+        if (input.isEmpty()) return ""
+        val sb = StringBuilder(input.length)
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (!isBidiControl(cp) && !isEmojiCodePoint(cp)) {
+                sb.appendCodePoint(cp)
+            }
+            i += charCount
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Normalizes Persian/Arabic letter variants (Yeh/Kaf), ZWNJ, Bidi controls, emoji,
+     * diacritics, and repeated spaces.
      */
     fun normalizePersianForMatch(input: String): String {
         if (input.isBlank()) return ""
-        val sb = StringBuilder(input.length)
-        for (ch in toLatinDigits(input)) {
-            when (ch) {
-                '\u064A', '\u0649', '\u06D2', '\u06CC' -> sb.append('\u06CC') // ی
-                '\u0643', '\u06A9' -> sb.append('\u06A9') // ک
-                '\u0629' -> sb.append('\u0647') // ه
-                '\u0622', '\u0623', '\u0625' -> sb.append('\u0627') // ا
-                '\u200C', '\u200B', '\u200E', '\u200F', '\uFEFF' -> sb.append(' ') // ZWNJ / bidi
-                in '\u064B'..'\u065F', '\u0670', '\u0640' -> Unit // harakat & tatweel
-                else -> sb.append(ch.lowercaseChar())
+        val latin = toLatinDigits(input)
+        val sb = StringBuilder(latin.length)
+        var i = 0
+        while (i < latin.length) {
+            val cp = latin.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            when {
+                isBidiControl(cp) -> Unit // Drop invisible Bidi markers without splitting words
+                isEmojiCodePoint(cp) -> sb.append(' ') // Prevent emoji from inflating word count or fusing adjacent words
+                cp == 0x064A || cp == 0x0649 || cp == 0x06D2 || cp == 0x06CC -> sb.append('\u06CC') // ی
+                cp == 0x0643 || cp == 0x06A9 -> sb.append('\u06A9') // ک
+                cp == 0x0629 -> sb.append('\u0647') // ه
+                cp == 0x0622 || cp == 0x0623 || cp == 0x0625 -> sb.append('\u0627') // ا
+                cp == 0x200C || cp == 0x200B || cp == 0x00A0 || cp == 0x202F -> sb.append(' ') // ZWNJ / ZWSP / NBSP
+                cp in 0x064B..0x065F || cp == 0x0670 || cp == 0x0640 -> Unit // harakat & tatweel
+                else -> sb.appendCodePoint(Character.toLowerCase(cp))
             }
+            i += charCount
         }
         return sb.toString()
             .replace(Regex("[\\p{Punct}،؛؟!«»]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    /**
+     * Counts meaningful words after stripping Bidi control characters, emoji, and punctuation.
+     */
+    fun countWordsForMatch(input: String): Int {
+        val normalized = normalizePersianForMatch(input)
+        if (normalized.isEmpty()) return 0
+        return normalized.split(' ').count { it.isNotBlank() }
     }
 
     fun formatTehranTime(epochMillis: Long, persianDigits: Boolean = true): String {

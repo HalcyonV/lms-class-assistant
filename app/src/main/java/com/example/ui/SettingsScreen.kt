@@ -1,6 +1,9 @@
 package com.example.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -10,11 +13,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,7 +34,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -59,9 +63,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.AppSettings
 import com.example.domain.BedtimeReadinessReport
+import com.example.domain.ChatMessageMode
+import com.example.domain.FarewellSettings
 import com.example.domain.OperationMode
 import com.example.domain.ReadinessItemId
 import com.example.domain.SchedulerSnapshot
+import com.example.ui.theme.SuccessContainer
 import com.example.ui.theme.SuccessGreen
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -71,6 +78,7 @@ fun SettingsScreen(
     schedulerSnapshot: SchedulerSnapshot,
     hasCredentials: Boolean,
     maskedUsername: String?,
+    hasActiveSession: Boolean = hasCredentials,
     onOperationModeChange: (OperationMode) -> Unit,
     onGreetingChange: (Boolean) -> Unit,
     onJoinAudioChange: (Boolean) -> Unit,
@@ -85,27 +93,35 @@ fun SettingsScreen(
     onOpenFullScreenIntentSettings: () -> Unit = {},
     bedtimeReadiness: BedtimeReadinessReport? = null,
     onReadinessItemClick: (ReadinessItemId) -> Unit = {},
-    onConfirmBeforeQuickCommentChange: (Boolean) -> Unit = {}
+    onConfirmBeforeQuickCommentChange: (Boolean) -> Unit = {},
+    onGreetingModeChange: (ChatMessageMode) -> Unit = {},
+    onGreetingMessageSave: (String) -> Unit = {},
+    onGreetingAutoWindowChange: (Int) -> Unit = {},
+    onGreetingLateModeChange: (ChatMessageMode) -> Unit = {},
+    onGreetingResetDefaults: () -> Unit = {},
+    onFarewellModeChange: (ChatMessageMode) -> Unit = {},
+    onFarewellSettingsSave: (FarewellSettings) -> Unit = {},
+    onFarewellResetDefaults: () -> Unit = {}
 ) {
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showQuickCommentsDialog by remember { mutableStateOf(false) }
 
     if (showLogoutDialog) {
-        AlertDialog(
+        NimkatAlertDialog(
+            title = "خروج و پاک‌سازی داده‌ها؟",
+            icon = Icons.AutoMirrored.Filled.Logout,
+            isDestructive = true,
+            confirmText = "پاک‌سازی",
             onDismissRequest = { showLogoutDialog = false },
-            title = { Text("خروج و پاک‌سازی داده‌ها؟") },
-            text = { Text("اطلاعات ورود، نشست و کلاس‌های ذخیره‌شده پاک می‌شوند.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onLogoutClearAll()
-                        showLogoutDialog = false
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("پاک‌سازی") }
+            onConfirm = {
+                onLogoutClearAll()
+                showLogoutDialog = false
             },
-            dismissButton = {
-                TextButton(onClick = { showLogoutDialog = false }) { Text("انصراف") }
+            text = {
+                Text(
+                    text = "اطلاعات ورود، نشست و کلاس‌های ذخیره‌شده پاک می‌شوند.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
             }
         )
     }
@@ -129,8 +145,8 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("settings_screen_list"),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (bedtimeReadiness != null) {
             item {
@@ -142,6 +158,26 @@ fun SettingsScreen(
         }
 
         item {
+            GreetingSettingsCard(
+                settings = settings.greetingSettings,
+                onModeChange = onGreetingModeChange,
+                onMessageSave = onGreetingMessageSave,
+                onAutoWindowMinutesChange = onGreetingAutoWindowChange,
+                onLateModeChange = onGreetingLateModeChange,
+                onResetDefaults = onGreetingResetDefaults
+            )
+        }
+
+        item {
+            FarewellSettingsCard(
+                settings = settings.farewellSettings,
+                onModeChange = onFarewellModeChange,
+                onSettingsSave = onFarewellSettingsSave,
+                onResetDefaults = onFarewellResetDefaults
+            )
+        }
+
+        item {
             SettingsCard(title = "حساب LMS") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -149,7 +185,7 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Text(
-                        text = if (hasCredentials) maskedUsername ?: "متصل" else "وارد نشده‌اید",
+                        text = if (hasActiveSession) maskedUsername ?: "نشست فعال" else "وارد نشده‌اید",
                         style = MaterialTheme.typography.titleSmall
                     )
                 }
@@ -160,7 +196,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .testTag("settings_login_button")
                 ) {
-                    Text(if (hasCredentials) "تغییر حساب" else "ورود به LMS")
+                    Text(if (hasActiveSession) "تغییر حساب" else "ورود به LMS")
                 }
                 TextButton(
                     onClick = onOpenWebViewLogin,
@@ -170,7 +206,7 @@ fun SettingsScreen(
                 ) {
                     Text("ورود از صفحه LMS")
                 }
-                if (hasCredentials) {
+                if (hasActiveSession) {
                     OutlinedButton(
                         onClick = { showLogoutDialog = true },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -196,10 +232,16 @@ fun SettingsScreen(
                         color = if (selected) {
                             MaterialTheme.colorScheme.primaryContainer
                         } else {
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = if (selected) {
+                            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                        } else {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .testTag("mode_option_${mode.name.lowercase()}")
                     ) {
                         Row(
@@ -237,14 +279,10 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                 }
-                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                ToggleRow(
-                    title = "پیام‌های خودکار چت",
-                    checked = settings.greetingEnabled,
-                    onCheckedChange = onGreetingChange,
-                    testTag = "toggle_greeting"
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                 ToggleRow(
                     title = "اتصال خودکار صوت (تنها شنونده)",
                     checked = settings.joinAudioEnabled,
@@ -259,7 +297,8 @@ fun SettingsScreen(
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -281,7 +320,9 @@ fun SettingsScreen(
                         )
                         TextButton(
                             onClick = { showQuickCommentsDialog = true },
-                            modifier = Modifier.testTag("settings_edit_quick_comments_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_edit_quick_comments_button")
                         ) {
                             Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -308,7 +349,10 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 2.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     ToggleRow(
                         title = "تأیید قبل از ارسال کامنت آماده",
                         checked = settings.confirmBeforeQuickComment,
@@ -333,7 +377,10 @@ fun SettingsScreen(
                     granted = schedulerSnapshot.notificationsGranted,
                     onClick = onRequestNotificationPermission
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
                 PermissionRow(
                     icon = Icons.Filled.Alarm,
                     title = "آلارم دقیق",
@@ -341,7 +388,10 @@ fun SettingsScreen(
                     granted = schedulerSnapshot.exactAlarmGranted,
                     onClick = onOpenExactAlarmSettings
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
                 PermissionRow(
                     icon = Icons.Filled.Lock,
                     title = "نمایش تمام‌صفحه روی صفحه قفل",
@@ -349,7 +399,10 @@ fun SettingsScreen(
                     granted = schedulerSnapshot.fullScreenIntentGranted,
                     onClick = onOpenFullScreenIntentSettings
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
                 PermissionRow(
                     icon = Icons.Filled.BatterySaver,
                     title = "معافیت باتری",
@@ -370,7 +423,8 @@ private fun SettingsCard(
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -399,13 +453,16 @@ private fun ToggleRow(
     testTag: String
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(
             text = title,
             style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f).padding(end = 12.dp)
         )
         Switch(
@@ -425,18 +482,40 @@ private fun PermissionRow(
     onClick: () -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .background(
+                        if (granted) SuccessContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (granted) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
                 if (!granted) {
                     Text(
                         hintWhenMissing,
@@ -447,24 +526,34 @@ private fun PermissionRow(
             }
         }
         if (granted) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = SuccessContainer
             ) {
-                Icon(
-                    Icons.Filled.CheckCircle,
-                    contentDescription = "فعال",
-                    tint = SuccessGreen,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    "فعال",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = SuccessGreen
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = "فعال",
+                        tint = SuccessGreen,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        "فعال",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuccessGreen
+                    )
+                }
             }
         } else {
-            TextButton(onClick = onClick) {
+            TextButton(
+                onClick = onClick,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Icon(
                     Icons.Filled.WarningAmber,
                     contentDescription = null,
@@ -489,9 +578,19 @@ private fun QuickCommentsEditorDialog(
     }
     var newComment by remember { mutableStateOf("") }
 
-    AlertDialog(
+    NimkatAlertDialog(
+        title = "ویرایش کامنت‌های آماده",
+        icon = Icons.Filled.Edit,
         onDismissRequest = onDismiss,
-        title = { Text("ویرایش کامنت‌های آماده") },
+        confirmText = "ذخیره",
+        confirmModifier = Modifier.testTag("quick_comment_save_button"),
+        onConfirm = {
+            val cleaned = buildList {
+                draft.forEach { if (it.isNotBlank()) add(it.trim()) }
+                if (newComment.isNotBlank()) add(newComment.trim())
+            }
+            if (cleaned.isNotEmpty()) onSave(cleaned) else onDismiss()
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -507,6 +606,7 @@ private fun QuickCommentsEditorDialog(
                             value = text,
                             onValueChange = { draft[index] = it },
                             singleLine = true,
+                            shape = NimkatDialogDefaults.FieldShape,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("quick_comment_field_$index")
@@ -534,6 +634,7 @@ private fun QuickCommentsEditorDialog(
                         onValueChange = { newComment = it },
                         placeholder = { Text("کامنت جدید...") },
                         singleLine = true,
+                        shape = NimkatDialogDefaults.FieldShape,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("quick_comment_new_input")
@@ -557,28 +658,16 @@ private fun QuickCommentsEditorDialog(
                 }
                 TextButton(
                     onClick = onReset,
-                    modifier = Modifier.testTag("quick_comment_reset_button")
+                    shape = NimkatDialogDefaults.ButtonShape,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("quick_comment_reset_button")
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("بازگشت به پیش‌فرض")
                 }
             }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val cleaned = buildList {
-                        draft.forEach { if (it.isNotBlank()) add(it.trim()) }
-                        if (newComment.isNotBlank()) add(newComment.trim())
-                    }
-                    if (cleaned.isNotEmpty()) onSave(cleaned) else onDismiss()
-                },
-                modifier = Modifier.testTag("quick_comment_save_button")
-            ) { Text("ذخیره") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("انصراف") }
         }
     )
 }

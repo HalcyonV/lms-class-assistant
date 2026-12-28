@@ -109,7 +109,7 @@ class UserExitVsServerStatusBugfixTest {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***111",
                         syncState = SyncBannerState.Idle,
                         onLoginClick = {},
@@ -263,7 +263,7 @@ class UserExitVsServerStatusBugfixTest {
                             batteryUnrestricted = true,
                             fullScreenIntentGranted = true
                         ),
-                        hasCredentials = true,
+                        hasActiveSession = true,
                         maskedUsername = "401***111",
                         syncState = SyncBannerState.Idle,
                         onLoginClick = {},

@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.edit
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -73,13 +74,13 @@ class KeystoreCredentialVault(context: Context) : CredentialVault {
     override fun save(username: String, password: String) {
         val (uCt, uIv) = encrypt(username.trim())
         val (pCt, pIv) = encrypt(password)
-        prefs.edit()
-            .putString(KEY_USER_CT, uCt)
-            .putString(KEY_USER_IV, uIv)
-            .putString(KEY_PASS_CT, pCt)
-            .putString(KEY_PASS_IV, pIv)
-            .putString(KEY_USER_HINT, com.example.domain.PersianTextUtils.maskUsername(username))
-            .apply()
+        prefs.edit {
+            putString(KEY_USER_CT, uCt)
+            putString(KEY_USER_IV, uIv)
+            putString(KEY_PASS_CT, pCt)
+            putString(KEY_PASS_IV, pIv)
+            putString(KEY_USER_HINT, com.example.domain.PersianTextUtils.maskUsername(username))
+        }
     }
 
     override fun load(): StoredCredentials? {
@@ -102,7 +103,7 @@ class KeystoreCredentialVault(context: Context) : CredentialVault {
     }
 
     override fun clear() {
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
         try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {

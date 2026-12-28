@@ -4,6 +4,7 @@ package com.example.domain
  * Pure-Kotlin state machine governing exact greeting/closing chat messages
  * and guaranteeing zero duplicate dispatches per class session.
  */
+@Deprecated("Use ChatTimePolicy and FarewellChatCounter instead")
 class MessageTriggerEngine(
     val classId: String,
     val endTimeMillis: Long,

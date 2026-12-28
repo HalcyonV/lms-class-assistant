@@ -11,11 +11,27 @@ import org.json.JSONObject
  */
 object BbbWebViewConfig {
     const val MIN_DESKTOP_CHROME_MAJOR: Int = 134
+    const val MIN_MOBILE_CHROME_MAJOR: Int = MIN_DESKTOP_CHROME_MAJOR
     const val DESKTOP_CHROME_USER_AGENT: String =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$MIN_DESKTOP_CHROME_MAJOR.0.0.0 Safari/537.36"
+    const val MOBILE_CHROME_USER_AGENT: String =
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$MIN_MOBILE_CHROME_MAJOR.0.0.0 Mobile Safari/537.36"
+    const val USE_WIDE_VIEWPORT: Boolean = false
+    const val LOAD_WITH_OVERVIEW_MODE: Boolean = false
 
     private val chromeMajorRegex = Regex("Chrome/(\\d+)\\.")
     private val sensitiveQueryRegex = Regex("([?&](?:sessionToken|token|auth|password|pass)=)[^&#\\s]+", RegexOption.IGNORE_CASE)
+
+    /**
+     * Produces a modern mobile Chrome User-Agent without Android WebView tokens (`; wv`, `Version/4.0`).
+     * Reuses the WebView's real Chromium major version when >= [MIN_MOBILE_CHROME_MAJOR];
+     * otherwise floors to Chrome 134 so BigBlueButton accepts the browser as modern mobile Chrome
+     * and renders its responsive mobile layout without horizontal slide overflow.
+     */
+    fun buildModernMobileChromeUserAgent(defaultWebViewUa: String?): String {
+        val major = resolveChromeMajor(defaultWebViewUa)
+        return "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Mobile Safari/537.36"
+    }
 
     /**
      * Produces a modern desktop Chrome User-Agent without Android WebView tokens (`; wv`, `Version/4.0`, `Mobile`).
@@ -23,14 +39,18 @@ object BbbWebViewConfig {
      * otherwise floors to Chrome 134 so BigBlueButton accepts the browser as modern desktop Chrome.
      */
     fun buildDesktopChromeUserAgent(defaultWebViewUa: String?): String {
+        val major = resolveChromeMajor(defaultWebViewUa)
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+    }
+
+    private fun resolveChromeMajor(defaultWebViewUa: String?): Int {
         val detectedMajor = chromeMajorRegex.find(defaultWebViewUa.orEmpty())
             ?.groupValues?.getOrNull(1)?.toIntOrNull()
-        val major = if (detectedMajor != null && detectedMajor >= MIN_DESKTOP_CHROME_MAJOR) {
+        return if (detectedMajor != null && detectedMajor >= MIN_DESKTOP_CHROME_MAJOR) {
             detectedMajor
         } else {
             MIN_DESKTOP_CHROME_MAJOR
         }
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
     }
 
     /**

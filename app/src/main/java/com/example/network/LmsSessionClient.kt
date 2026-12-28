@@ -9,6 +9,7 @@ import com.example.domain.LmsCalendarParser
 import com.example.domain.LmsNodeRoomsParser
 import com.example.domain.LmsScheduleMerger
 import com.example.domain.LmsUrlPolicy
+import com.example.domain.NodeRoomsParseResult
 import com.example.domain.PersianTextUtils
 import com.example.domain.ServerClock
 import com.example.domain.TwoSourceMergeResult
@@ -26,9 +27,13 @@ import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.io.IOException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 sealed class LmsSyncResult {
     data class Success(
@@ -59,7 +64,8 @@ sealed class LmsSyncResult {
     data class NetworkError(
         val stepFa: String,
         val messageFa: String,
-        val diagnosticSummary: String = ""
+        val diagnosticSummary: String = "",
+        val isSslError: Boolean = false
     ) : LmsSyncResult()
 
     data class ParseError(
@@ -75,7 +81,10 @@ sealed class LmsSyncResult {
 
 sealed class WebViewSessionPrepResult {
     data class Ready(val userDisplayName: String? = null) : WebViewSessionPrepResult()
-    data class Failed(val reasonFa: String) : WebViewSessionPrepResult()
+    data class Failed(
+        val reasonFa: String,
+        val isSslError: Boolean = false
+    ) : WebViewSessionPrepResult()
 }
 
 /**
@@ -163,6 +172,11 @@ class LmsSessionClient(
             }
             response
         }
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            validateRedirectHopUrl(req.url.toString())
+            chain.proceed(req)
+        }
         .build()
 
     fun clearSessionCookies() {
@@ -191,65 +205,229 @@ class LmsSessionClient(
     }
 
     /**
+     * Performs a lightweight HTTPS HEAD request to the official LMS host strictly to refresh
+     * [serverClock] from the HTTP `Date` response header (e.g. after WebView login completes).
+     * Never throws; returns true when a valid `Date` header was received.
+     */
+    fun syncServerClockFromServer(url: String = LmsUrlPolicy.OFFICIAL_DASHBOARD_URL): Boolean {
+        if (!LmsUrlPolicy.isOfficialLmsCredentialUrl(url)) return false
+        val beforeSyncedAt = serverClock.lastSyncedAtDeviceMillis()
+        return try {
+            val req = Request.Builder().url(url).head().build()
+            httpClient.newCall(req).execute().use { resp ->
+                // The OkHttp interceptor already parses Date and notifies onServerClockUpdated.
+                serverClock.lastSyncedAtDeviceMillis() > beforeSyncedAt || !resp.header("Date").isNullOrBlank()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Fetches the calendar page safely:
      * - Serialized via [sessionMutex] with session entry and cookie clearing.
      * - Tries existing WebView cookies first if requested.
      * - If logged out / empty calendar shell, ALWAYS performs login via dashboard https://lms3.ui.ac.ir/
      *   and re-fetches /pages/calendar/ with the fresh session.
      */
+    enum class PartialFailureKind {
+        SSL,
+        SESSION_EXPIRED,
+        AUTH,
+        TRANSIENT_NETWORK,
+        PARSE_OR_PARTIAL
+    }
+
+    companion object {
+        const val SSL_ERROR_MESSAGE_FA =
+            "اتصال امن به سرور کلاس برقرار نشد. اگر VPN یا پروکسی روشن است آن را خاموش کنید و تاریخ گوشی را بررسی کنید"
+        const val SOCKET_ERROR_MESSAGE_FA =
+            "ارتباط شبکه با سرور قطع شد. اتصال اینترنت را بررسی کنید و دوباره تلاش کنید."
+        const val GENERIC_NETWORK_ERROR_MESSAGE_FA =
+            "ارتباط با سرور کلاس برقرار نشد. اتصال اینترنت را بررسی کنید."
+        const val GENERIC_UNEXPECTED_ERROR_MESSAGE_FA =
+            "خطای غیرمنتظره در ارتباط با سرور رخ داد."
+
+        /**
+         * Enforces HTTPS and allowed ui.ac.ir host policy on every network request/redirect hop.
+         * Throws [IOException] for HTTP downgrades or redirects to unrelated external hosts.
+         */
+        fun validateRedirectHopUrl(hopUrl: String, extraAllowedHost: String = "") {
+            if (!hopUrl.startsWith("https://", ignoreCase = true)) {
+                throw IOException("اتصال غیرامن یا دانگرید HTTP مسدود شد (فقط HTTPS مجاز است).")
+            }
+            if (!LmsUrlPolicy.isAllowedSessionUrl(hopUrl, extraAllowedHost)) {
+                throw IOException("هدایت به دامنه خارج از ui.ac.ir مسدود شد.")
+            }
+        }
+
+        /**
+         * Returns true if [error] or any cause in its chain represents a TLS/SSL or
+         * certificate validation failure.
+         */
+        fun isSslThrowable(error: Throwable?): Boolean {
+            var current = error
+            val visited = HashSet<Throwable>()
+            while (current != null && visited.add(current)) {
+                if (current is SSLException ||
+                    current is CertPathValidatorException ||
+                    current is CertificateException
+                ) {
+                    return true
+                }
+                current = current.cause
+            }
+            return false
+        }
+
+        fun buildTechnicalSummary(error: Throwable): String {
+            val parts = mutableListOf<String>()
+            var current: Throwable? = error
+            val visited = HashSet<Throwable>()
+            while (current != null && visited.add(current) && parts.size < 3) {
+                val label = current.javaClass.simpleName
+                val msg = current.message?.trim().orEmpty()
+                parts.add(if (msg.isNotEmpty()) "$label: $msg" else label)
+                current = current.cause
+            }
+            return parts.joinToString(" <- ").take(240)
+        }
+
+        /**
+         * Maps a network or unexpected throwable into a clean user-facing [LmsSyncResult.NetworkError].
+         * Technical Java/SSL details are placed strictly in [LmsSyncResult.NetworkError.diagnosticSummary].
+         */
+        fun mapNetworkException(stepFa: String, error: Throwable): LmsSyncResult.NetworkError {
+            return when {
+                error is SSLException || isSslThrowable(error) -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = SSL_ERROR_MESSAGE_FA,
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = true
+                )
+                error is UnknownHostException -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = "دسترسی به سرور lms3.ui.ac.ir ممکن نیست. اتصال اینترنت یا VPN را بررسی کنید.",
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = false
+                )
+                error is SocketTimeoutException -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = "زمان انتظار برای پاسخ سامانه LMS به پایان رسید.",
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = false
+                )
+                error is SocketException -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = SOCKET_ERROR_MESSAGE_FA,
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = false
+                )
+                error is IOException -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = GENERIC_NETWORK_ERROR_MESSAGE_FA,
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = false
+                )
+                else -> LmsSyncResult.NetworkError(
+                    stepFa = stepFa,
+                    messageFa = GENERIC_UNEXPECTED_ERROR_MESSAGE_FA,
+                    diagnosticSummary = buildTechnicalSummary(error),
+                    isSslError = false
+                )
+            }
+        }
+
+        /**
+         * Formats a single concise log line with the stage name appearing EXACTLY once.
+         * SSL errors log the exact simple SSL message rather than a generic network error prefix.
+         */
+        fun formatNetworkErrorLog(stepFa: String, messageFa: String, isSslError: Boolean): String {
+            return if (isSslError) {
+                "مرحله «$stepFa»: $messageFa"
+            } else {
+                "خطای شبکه در مرحله «$stepFa»: $messageFa"
+            }
+        }
+
+        fun isSslErrorReason(reasonFa: String): Boolean = reasonFa == SSL_ERROR_MESSAGE_FA
+
+        fun classifyPartialFailure(failure: TwoSourceMergeResult.PartialFailure): PartialFailureKind {
+            val diag = failure.diagnosticSummary
+            return when {
+                isSslErrorReason(failure.reasonFa) -> PartialFailureKind.SSL
+                failure.isSessionExpired -> PartialFailureKind.SESSION_EXPIRED
+                failure.failedSourceFa == "لاگین" -> PartialFailureKind.AUTH
+                failure.failedSourceFa == "دریافت صفحات" ||
+                    diag.contains("IOException", ignoreCase = true) ||
+                    diag.contains("SocketException", ignoreCase = true) ||
+                    diag.contains("SocketTimeoutException", ignoreCase = true) ||
+                    diag.contains("UnknownHostException", ignoreCase = true) ||
+                    diag.contains("ConnectException", ignoreCase = true) ||
+                    diag.contains("HTTP ") -> PartialFailureKind.TRANSIENT_NETWORK
+                else -> PartialFailureKind.PARSE_OR_PARTIAL
+            }
+        }
+
+        /**
+         * Allows at most one automatic retry for transient non-SSL errors only.
+         * SSL/certificate failures never auto-retry (manual retry button remains available).
+         */
+        fun shouldAutoRetry(firstAttempt: LmsSyncResult): Boolean =
+            (firstAttempt is LmsSyncResult.NetworkError && !firstAttempt.isSslError) ||
+                firstAttempt is LmsSyncResult.NeedsInteractiveLogin ||
+                firstAttempt is LmsSyncResult.ParseError
+    }
+
     suspend fun fetchAndParseCalendar(
         username: String?,
         password: String?,
         parserConfig: CalendarParserConfig,
         extraBbbHost: String,
         useWebViewCookiesFirst: Boolean = true
+    ): LmsSyncResult = fetchAndParseCalendarWith(
+        hasCredentials = !username.isNullOrBlank() && !password.isNullOrEmpty()
+    ) { attemptUseWebViewCookies ->
+        fetchAndParseCalendarOnce(
+            username = username,
+            password = password,
+            parserConfig = parserConfig,
+            extraBbbHost = extraBbbHost,
+            useWebViewCookiesFirst = if (attemptUseWebViewCookies) useWebViewCookiesFirst else false
+        )
+    }
+
+    internal suspend fun fetchAndParseCalendarWith(
+        hasCredentials: Boolean,
+        runAttempt: suspend (useWebViewCookiesFirst: Boolean) -> LmsSyncResult
     ): LmsSyncResult = sessionMutex.withLock {
         withContext(Dispatchers.IO) {
-        val firstAttempt = fetchAndParseCalendarOnce(
-            username = username,
-            password = password,
-            parserConfig = parserConfig,
-            extraBbbHost = extraBbbHost,
-            useWebViewCookiesFirst = useWebViewCookiesFirst
-        )
-        if (firstAttempt is LmsSyncResult.Success) {
-            return@withContext firstAttempt
-        }
-        // Proven server rule: auto-retry ONCE with a fresh dashboard login for transient network/session glitches
-        if (username.isNullOrBlank() || password.isNullOrEmpty()) {
-            return@withContext firstAttempt
-        }
-        val shouldRetry = firstAttempt is LmsSyncResult.NetworkError ||
-            firstAttempt is LmsSyncResult.NeedsInteractiveLogin ||
-            firstAttempt is LmsSyncResult.ParseError
-        if (!shouldRetry) {
-            return@withContext firstAttempt
-        }
-        val retryAttempt = fetchAndParseCalendarOnce(
-            username = username,
-            password = password,
-            parserConfig = parserConfig,
-            extraBbbHost = extraBbbHost,
-            useWebViewCookiesFirst = false
-        )
-        if (retryAttempt is LmsSyncResult.Success) {
-            return@withContext retryAttempt
-        }
-        return@withContext when (retryAttempt) {
-            is LmsSyncResult.AuthError -> retryAttempt.copy(
-                diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
-            )
-            is LmsSyncResult.NeedsInteractiveLogin -> retryAttempt.copy(
-                diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
-            )
-            is LmsSyncResult.NetworkError -> retryAttempt.copy(
-                diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
-            )
-            is LmsSyncResult.ParseError -> retryAttempt.copy(
-                diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
-            )
-            is LmsSyncResult.Success -> retryAttempt
-        }
+            val firstAttempt = runAttempt(true)
+            if (firstAttempt is LmsSyncResult.Success) {
+                return@withContext firstAttempt
+            }
+            if (!hasCredentials || !shouldAutoRetry(firstAttempt)) {
+                return@withContext firstAttempt
+            }
+            val retryAttempt = runAttempt(false)
+            if (retryAttempt is LmsSyncResult.Success) {
+                return@withContext retryAttempt
+            }
+            return@withContext when (retryAttempt) {
+                is LmsSyncResult.AuthError -> retryAttempt.copy(
+                    diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
+                )
+                is LmsSyncResult.NeedsInteractiveLogin -> retryAttempt.copy(
+                    diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
+                )
+                is LmsSyncResult.NetworkError -> retryAttempt.copy(
+                    diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
+                )
+                is LmsSyncResult.ParseError -> retryAttempt.copy(
+                    diagnosticSummary = listOf(retryAttempt.diagnosticSummary, "پس از ۱ تلاش مجدد خودکار").filter { it.isNotBlank() }.joinToString(" | ")
+                )
+                is LmsSyncResult.Success -> retryAttempt
+            }
         }
     }
 
@@ -389,30 +567,16 @@ class LmsSessionClient(
     }
 } catch (e: CancellationException) {
     throw e
+} catch (e: SSLException) {
+    mapNetworkException(currentStep, e)
 } catch (e: UnknownHostException) {
-    LmsSyncResult.NetworkError(
-        stepFa = currentStep,
-        messageFa = "دسترسی به سرور lms3.ui.ac.ir ممکن نیست. اتصال اینترنت یا VPN را بررسی کنید.",
-        diagnosticSummary = e.message ?: "UnknownHostException"
-    )
+    mapNetworkException(currentStep, e)
 } catch (e: SocketTimeoutException) {
-    LmsSyncResult.NetworkError(
-        stepFa = currentStep,
-        messageFa = "زمان انتظار برای پاسخ سامانه LMS به پایان رسید.",
-        diagnosticSummary = e.message ?: "SocketTimeoutException"
-    )
+    mapNetworkException(currentStep, e)
 } catch (e: IOException) {
-    LmsSyncResult.NetworkError(
-        stepFa = currentStep,
-        messageFa = "خطای شبکه در مرحله «$currentStep»: ${e.message ?: "نامشخص"}",
-        diagnosticSummary = e.javaClass.simpleName
-    )
+    mapNetworkException(currentStep, e)
 } catch (e: Exception) {
-    LmsSyncResult.NetworkError(
-        stepFa = currentStep,
-        messageFa = "خطای غیرمنتظره در مرحله «$currentStep»: ${e.javaClass.simpleName}",
-        diagnosticSummary = e.message.orEmpty().take(120)
-    )
+    mapNetworkException(currentStep, e)
 }
     }
 
@@ -421,37 +585,83 @@ class LmsSessionClient(
      * under [sessionMutex]. Partial failure in either page returns [TwoSourceMergeResult.PartialFailure]
      * so cached sessions are never wiped.
      */
-    suspend fun fetchAndParseMergedSchedule(
+    internal class LoginFlowException(
+        val reasonFa: String,
+        val diagnostics: String = "",
+        val isNeedsInteractive: Boolean = false
+    ) : Exception(reasonFa)
+
+    internal fun isSessionExpiredHtml(
+        calendarBody: String?,
+        nodeRoomsBody: String?,
+        parserConfig: CalendarParserConfig = CalendarParserConfig(),
+        extraBbbHost: String = ""
+    ): Boolean {
+        val calExpired = calendarBody != null &&
+            LmsCalendarParser(config = parserConfig, extraAllowedHost = extraBbbHost)
+                .parse(calendarBody) is CalendarParseResult.SessionExpired
+        val nrExpired = nodeRoomsBody != null &&
+            LmsNodeRoomsParser(extraAllowedHost = extraBbbHost)
+                .parse(nodeRoomsBody) is NodeRoomsParseResult.SessionExpired
+        return calExpired || nrExpired
+    }
+
+    internal suspend fun executeMergedScheduleFetch(
         username: String?,
         password: String?,
-        parserConfig: CalendarParserConfig,
-        extraBbbHost: String,
-        useWebViewCookiesFirst: Boolean = true
+        parserConfig: CalendarParserConfig = CalendarParserConfig(),
+        extraBbbHost: String = "",
+        useWebViewCookiesFirst: Boolean = true,
+        readCookies: () -> String? = { readWebViewCookies() },
+        clearCookies: () -> Unit = { cookieJar.clear() },
+        syncCookies: () -> Unit = { syncCookiesToWebView() },
+        performLogin: (String, String) -> LoginOutcome = { u, p -> loginViaDashboard(u, p) {} },
+        performGet: (String, String?) -> HttpResponseSnapshot = { url, header -> httpGet(url, header) }
     ): TwoSourceMergeResult = fetchAndParseMergedScheduleWith(
         parserConfig = parserConfig,
         extraBbbHost = extraBbbHost,
         fetchPages = {
-            val webViewCookieHeader = if (useWebViewCookiesFirst) readWebViewCookies() else null
+            val webViewCookieHeader = if (useWebViewCookiesFirst) readCookies() else null
             val hasCreds = !username.isNullOrBlank() && !password.isNullOrEmpty()
+            var loggedInFresh = false
 
             if (webViewCookieHeader.isNullOrBlank() && hasCreds) {
-                cookieJar.clear()
-                when (val outcome = loginViaDashboard(username!!, password!!) {}) {
-                    is LoginOutcome.Success -> syncCookiesToWebView()
-                    is LoginOutcome.NeedsInteractive -> throw IOException(outcome.reasonFa)
-                    is LoginOutcome.Failure -> throw IOException(outcome.reasonFa)
+                clearCookies()
+                when (val outcome = performLogin(username, password)) {
+                    is LoginOutcome.Success -> {
+                        syncCookies()
+                        loggedInFresh = true
+                    }
+                    is LoginOutcome.NeedsInteractive -> throw LoginFlowException(
+                        reasonFa = outcome.reasonFa,
+                        diagnostics = outcome.diagnostics,
+                        isNeedsInteractive = true
+                    )
+                    is LoginOutcome.Failure -> throw LoginFlowException(
+                        reasonFa = outcome.reasonFa,
+                        diagnostics = outcome.diagnostics,
+                        isNeedsInteractive = false
+                    )
                 }
             }
 
-            val calResp = httpGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, webViewCookieHeader)
-            val nrResp = httpGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, webViewCookieHeader)
-            if ((calResp.code !in 200..399 || nrResp.code !in 200..399) && hasCreds) {
-                cookieJar.clear()
-                when (val outcome = loginViaDashboard(username!!, password!!) {}) {
+            val effectiveCookie = if (loggedInFresh) null else webViewCookieHeader
+            val calResp = performGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, effectiveCookie)
+            val nrResp = performGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, effectiveCookie)
+            val httpFailed = calResp.code !in 200..399 || nrResp.code !in 200..399
+            val sessionExpired200 = !httpFailed && isSessionExpiredHtml(
+                calendarBody = calResp.body,
+                nodeRoomsBody = nrResp.body,
+                parserConfig = parserConfig,
+                extraBbbHost = extraBbbHost
+            )
+            if ((httpFailed || sessionExpired200) && hasCreds && !loggedInFresh) {
+                clearCookies()
+                when (val outcome = performLogin(username, password)) {
                     is LoginOutcome.Success -> {
-                        syncCookiesToWebView()
-                        val retryCal = httpGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, extraCookieHeader = null)
-                        val retryNr = httpGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, extraCookieHeader = null)
+                        syncCookies()
+                        val retryCal = performGet(LmsUrlPolicy.OFFICIAL_CALENDAR_URL, null)
+                        val retryNr = performGet(LmsUrlPolicy.OFFICIAL_NODEROOMS_URL, null)
                         Pair(
                             if (retryCal.code in 200..399) Result.success(retryCal.body)
                             else Result.failure(IOException("HTTP ${retryCal.code}")),
@@ -460,12 +670,36 @@ class LmsSessionClient(
                         )
                     }
                     is LoginOutcome.NeedsInteractive -> Pair(
-                        Result.failure(IOException(outcome.reasonFa)),
-                        Result.failure(IOException(outcome.reasonFa))
+                        Result.failure(
+                            LoginFlowException(
+                                reasonFa = outcome.reasonFa,
+                                diagnostics = outcome.diagnostics,
+                                isNeedsInteractive = true
+                            )
+                        ),
+                        Result.failure(
+                            LoginFlowException(
+                                reasonFa = outcome.reasonFa,
+                                diagnostics = outcome.diagnostics,
+                                isNeedsInteractive = true
+                            )
+                        )
                     )
                     is LoginOutcome.Failure -> Pair(
-                        Result.failure(IOException(outcome.reasonFa)),
-                        Result.failure(IOException(outcome.reasonFa))
+                        Result.failure(
+                            LoginFlowException(
+                                reasonFa = outcome.reasonFa,
+                                diagnostics = outcome.diagnostics,
+                                isNeedsInteractive = false
+                            )
+                        ),
+                        Result.failure(
+                            LoginFlowException(
+                                reasonFa = outcome.reasonFa,
+                                diagnostics = outcome.diagnostics,
+                                isNeedsInteractive = false
+                            )
+                        )
                     )
                 }
             } else {
@@ -477,6 +711,20 @@ class LmsSessionClient(
                 )
             }
         }
+    )
+
+    suspend fun fetchAndParseMergedSchedule(
+        username: String?,
+        password: String?,
+        parserConfig: CalendarParserConfig,
+        extraBbbHost: String,
+        useWebViewCookiesFirst: Boolean = true
+    ): TwoSourceMergeResult = executeMergedScheduleFetch(
+        username = username,
+        password = password,
+        parserConfig = parserConfig,
+        extraBbbHost = extraBbbHost,
+        useWebViewCookiesFirst = useWebViewCookiesFirst
     )
 
     /**
@@ -493,25 +741,75 @@ class LmsSessionClient(
                 fetchPages()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: LoginFlowException) {
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "لاگین",
+                    reasonFa = e.reasonFa,
+                    isSessionExpired = e.isNeedsInteractive,
+                    diagnosticSummary = e.diagnostics
+                )
+            } catch (e: SSLException) {
                 return@withContext TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "دریافت صفحات",
-                    reasonFa = "خطای شبکه هنگام دریافت همزمان تقویم و noderooms: ${e.message ?: e.javaClass.simpleName}"
+                    reasonFa = SSL_ERROR_MESSAGE_FA,
+                    diagnosticSummary = buildTechnicalSummary(e)
+                )
+            } catch (e: IOException) {
+                val mapped = mapNetworkException("دریافت صفحات", e)
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "دریافت صفحات",
+                    reasonFa = mapped.messageFa,
+                    diagnosticSummary = mapped.diagnosticSummary
+                )
+            } catch (e: Exception) {
+                val mapped = mapNetworkException("دریافت صفحات", e)
+                return@withContext TwoSourceMergeResult.PartialFailure(
+                    failedSourceFa = "دریافت صفحات",
+                    reasonFa = mapped.messageFa,
+                    diagnosticSummary = mapped.diagnosticSummary
                 )
             }
 
             val calendarHtml = calendarHtmlResult.getOrElse { err ->
                 if (err is CancellationException) throw err
+                if (err is LoginFlowException) {
+                    return@withContext TwoSourceMergeResult.PartialFailure(
+                        failedSourceFa = "لاگین",
+                        reasonFa = err.reasonFa,
+                        isSessionExpired = err.isNeedsInteractive,
+                        diagnosticSummary = err.diagnostics
+                    )
+                }
+                val reason = if (isSslThrowable(err)) {
+                    SSL_ERROR_MESSAGE_FA
+                } else {
+                    "دریافت صفحه تقویم/امروز ناموفق بود؛ کش قبلی حفظ شد."
+                }
                 return@withContext TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "تقویم/امروز",
-                    reasonFa = "دریافت صفحه تقویم/امروز ناموفق بود (${err.message ?: err.javaClass.simpleName})؛ کش قبلی حفظ شد."
+                    reasonFa = reason,
+                    diagnosticSummary = buildTechnicalSummary(err)
                 )
             }
             val nodeRoomsHtml = nodeRoomsHtmlResult.getOrElse { err ->
                 if (err is CancellationException) throw err
+                if (err is LoginFlowException) {
+                    return@withContext TwoSourceMergeResult.PartialFailure(
+                        failedSourceFa = "لاگین",
+                        reasonFa = err.reasonFa,
+                        isSessionExpired = err.isNeedsInteractive,
+                        diagnosticSummary = err.diagnostics
+                    )
+                }
+                val reason = if (isSslThrowable(err)) {
+                    SSL_ERROR_MESSAGE_FA
+                } else {
+                    "دریافت صفحه noderooms ناموفق بود؛ کش قبلی حفظ شد."
+                }
                 return@withContext TwoSourceMergeResult.PartialFailure(
                     failedSourceFa = "noderooms",
-                    reasonFa = "دریافت صفحه noderooms ناموفق بود (${err.message ?: err.javaClass.simpleName})؛ کش قبلی حفظ شد."
+                    reasonFa = reason,
+                    diagnosticSummary = buildTechnicalSummary(err)
                 )
             }
 
@@ -570,12 +868,46 @@ class LmsSessionClient(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: SSLException) {
+                // Never auto-retry SSL errors and never expose raw Java SSL details
+                return@ensureSessionForWebViewWith WebViewSessionPrepResult.Failed(
+                    reasonFa = SSL_ERROR_MESSAGE_FA,
+                    isSslError = true
+                )
+            } catch (e: SocketException) {
                 if (attempt == 1) {
                     return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
                         WebViewSessionPrepResult.Ready(null)
                     } else {
-                        WebViewSessionPrepResult.Failed("مرحله لاگین (پس از ۱ تلاش مجدد): ${e.message ?: e.javaClass.simpleName}")
+                        WebViewSessionPrepResult.Failed(SOCKET_ERROR_MESSAGE_FA, isSslError = false)
+                    }
+                }
+            } catch (e: IOException) {
+                if (isSslThrowable(e)) {
+                    return@ensureSessionForWebViewWith WebViewSessionPrepResult.Failed(
+                        reasonFa = SSL_ERROR_MESSAGE_FA,
+                        isSslError = true
+                    )
+                }
+                if (attempt == 1) {
+                    return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
+                        WebViewSessionPrepResult.Ready(null)
+                    } else {
+                        WebViewSessionPrepResult.Failed(GENERIC_NETWORK_ERROR_MESSAGE_FA, isSslError = false)
+                    }
+                }
+            } catch (e: Exception) {
+                if (isSslThrowable(e)) {
+                    return@ensureSessionForWebViewWith WebViewSessionPrepResult.Failed(
+                        reasonFa = SSL_ERROR_MESSAGE_FA,
+                        isSslError = true
+                    )
+                }
+                if (attempt == 1) {
+                    return@ensureSessionForWebViewWith if (!readWebViewCookies().isNullOrBlank()) {
+                        WebViewSessionPrepResult.Ready(null)
+                    } else {
+                        WebViewSessionPrepResult.Failed(GENERIC_UNEXPECTED_ERROR_MESSAGE_FA, isSslError = false)
                     }
                 }
             }
@@ -594,8 +926,16 @@ class LmsSessionClient(
                 action()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SSLException) {
+                WebViewSessionPrepResult.Failed(SSL_ERROR_MESSAGE_FA, isSslError = true)
+            } catch (e: SocketException) {
+                WebViewSessionPrepResult.Failed(SOCKET_ERROR_MESSAGE_FA, isSslError = false)
             } catch (e: Exception) {
-                WebViewSessionPrepResult.Failed("مرحله لاگین: ${e.message ?: e.javaClass.simpleName}")
+                if (isSslThrowable(e)) {
+                    WebViewSessionPrepResult.Failed(SSL_ERROR_MESSAGE_FA, isSslError = true)
+                } else {
+                    WebViewSessionPrepResult.Failed(GENERIC_UNEXPECTED_ERROR_MESSAGE_FA, isSslError = false)
+                }
             }
         }
     }
@@ -668,7 +1008,7 @@ class LmsSessionClient(
         }
     }
 
-    private data class HttpResponseSnapshot(
+    internal data class HttpResponseSnapshot(
         val code: Int,
         val finalUrl: String,
         val body: String
@@ -688,7 +1028,7 @@ class LmsSessionClient(
         }
     }
 
-    private sealed class LoginOutcome {
+    internal sealed class LoginOutcome {
         data class Success(val userDisplayName: String?) : LoginOutcome()
         data class NeedsInteractive(
             val stepFa: String,
