@@ -793,7 +793,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val testSession = ClassSession(
             id = "ui_lms_testroom",
             title = "جلسه تست برگزاری LMS",
-            startTimeMillis = System.currentTimeMillis(),
+            startTimeMillis = container.lmsClient.serverClock.adjustedNowMillis(),
             endTimeMillis = 0L,
             joinUrl = com.example.domain.LmsUrlPolicy.OFFICIAL_TEST_ROOM_URL
         )

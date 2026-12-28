@@ -1,5 +1,6 @@
 package com.example.session
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -27,6 +30,8 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -38,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -46,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -69,8 +76,20 @@ fun SessionHeader(
     onStop: () -> Unit,
     showRoomActions: Boolean = false,
     onOpenChat: () -> Unit = {},
-    onFitSlide: () -> Unit = {}
+    onFitSlide: () -> Unit = {},
+    isCollapsed: Boolean = false,
+    onToggleCollapse: () -> Unit = {},
+    showFitSlideButton: Boolean = false,
+    isChatOpen: Boolean = false
 ) {
+    val statusDotColor = when {
+        progress.entryStatus == SessionStepStatus.FAILED ||
+            progress.audioStatus == SessionStepStatus.FAILED -> MaterialTheme.colorScheme.errorContainer
+        progress.entryStatus == SessionStepStatus.DONE &&
+            (progress.audioStatus == SessionStepStatus.DONE || progress.audioStatus == SessionStepStatus.DISABLED) -> SuccessGreen
+        else -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.primary,
         contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -80,30 +99,97 @@ fun SessionHeader(
         Column(
             modifier = Modifier
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(
+                    horizontal = if (isCollapsed) 10.dp else 12.dp,
+                    vertical = if (isCollapsed) 4.dp else 6.dp
+                ),
+            verticalArrangement = Arrangement.spacedBy(if (isCollapsed) 0.dp else 6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = classTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (isManualMode) {
-                        Text(
-                            text = "حالت دستی • پیام خودکار",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isCollapsed) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
                         )
                     }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = classTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isManualMode && !isCollapsed) {
+                            Text(
+                                text = "حالت دستی • پیام خودکار",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
+
+                if (showRoomActions) {
+                    IconButton(
+                        onClick = onOpenChat,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("open_bbb_chat_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isChatOpen) {
+                                        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                contentDescription = if (isChatOpen) "بستن گپ" else "باز کردن چت کلاس",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                IconButton(
+                    onClick = onToggleCollapse,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("session_header_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = if (isCollapsed) {
+                            Icons.Filled.KeyboardArrowDown
+                        } else {
+                            Icons.Filled.KeyboardArrowUp
+                        },
+                        contentDescription = if (isCollapsed) "باز کردن نوار بالا" else "جمع کردن نوار بالا",
+                        tint = MaterialTheme.colorScheme.onPrimary
+                    )
+                }
+
                 Button(
                     onClick = onStop,
                     colors = ButtonDefaults.buttonColors(
@@ -111,6 +197,11 @@ fun SessionHeader(
                         contentColor = MaterialTheme.colorScheme.onError
                     ),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = if (isCollapsed) {
+                        PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    } else {
+                        PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    },
                     modifier = Modifier.testTag("session_stop_button")
                 ) {
                     Icon(
@@ -120,111 +211,101 @@ fun SessionHeader(
                     )
                     Text(
                         text = "توقف",
+                        maxLines = 1,
                         modifier = Modifier.padding(start = 4.dp)
                     )
                 }
             }
 
-            // Locked hardware safety indicators
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LockedSafetyChip(Icons.Filled.MicOff, "میکروفون خاموش")
-                LockedSafetyChip(Icons.Filled.VideocamOff, "دوربین خاموش")
-            }
-
-            // Step-by-step live status with clear checkmarks
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.testTag("session_step_status_row")
-            ) {
-                StepStatusBadge(
-                    label = progress.entryLabel,
-                    status = progress.entryStatus,
-                    testTag = "step_entry_badge"
-                )
-                StepStatusBadge(
-                    label = progress.audioLabel,
-                    status = progress.audioStatus,
-                    testTag = "step_audio_badge"
-                )
-                StepStatusBadge(
-                    label = progress.greetingLabel,
-                    status = progress.greetingStatus,
-                    testTag = "step_greeting_badge"
-                )
-                if (progress.closingLabel.isNotBlank()) {
-                    StepStatusBadge(
-                        label = progress.closingLabel,
-                        status = progress.closingStatus,
-                        testTag = "step_closing_badge"
-                    )
-                }
-            }
-
-            if (showAudioRetry || showRoomActions) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            AnimatedVisibility(visible = !isCollapsed) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (showRoomActions) {
-                        OutlinedButton(
-                            onClick = onOpenChat,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("open_bbb_chat_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Chat,
-                                contentDescription = "باز کردن چت کلاس",
-                                modifier = Modifier.size(16.dp)
+                    // Locked hardware safety indicators
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LockedSafetyChip(Icons.Filled.MicOff, "میکروفون خاموش")
+                        LockedSafetyChip(Icons.Filled.VideocamOff, "دوربین خاموش")
+                    }
+
+                    // Step-by-step live status with clear checkmarks
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.testTag("session_step_status_row")
+                    ) {
+                        StepStatusBadge(
+                            label = progress.entryLabel,
+                            status = progress.entryStatus,
+                            testTag = "step_entry_badge"
+                        )
+                        StepStatusBadge(
+                            label = progress.audioLabel,
+                            status = progress.audioStatus,
+                            testTag = "step_audio_badge"
+                        )
+                        StepStatusBadge(
+                            label = progress.greetingLabel,
+                            status = progress.greetingStatus,
+                            testTag = "step_greeting_badge"
+                        )
+                        if (progress.closingLabel.isNotBlank()) {
+                            StepStatusBadge(
+                                label = progress.closingLabel,
+                                status = progress.closingStatus,
+                                testTag = "step_closing_badge"
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text("چت")
-                        }
-                        OutlinedButton(
-                            onClick = onFitSlide,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("fit_bbb_slide_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.FitScreen,
-                                contentDescription = "تنظیم اسلاید با صفحه",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("تنظیم اسلاید")
                         }
                     }
-                    if (showAudioRetry) {
-                        OutlinedButton(
-                            onClick = onRetryAudio,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("session_retry_audio_button")
+
+                    if (showAudioRetry || (showRoomActions && showFitSlideButton)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("تلاش مجدد صوت")
+                            if (showRoomActions && showFitSlideButton) {
+                                OutlinedButton(
+                                    onClick = onFitSlide,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("fit_bbb_slide_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.FitScreen,
+                                        contentDescription = "تنظیم اسلاید با صفحه",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("تنظیم اسلاید")
+                                }
+                            }
+                            if (showAudioRetry) {
+                                OutlinedButton(
+                                    onClick = onRetryAudio,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("session_retry_audio_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("تلاش مجدد صوت")
+                                }
+                            }
                         }
                     }
                 }

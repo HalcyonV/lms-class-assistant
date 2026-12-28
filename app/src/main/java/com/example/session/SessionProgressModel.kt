@@ -103,7 +103,8 @@ data class BbbRoomInspection(
     val visibleSnippet: String = "",
     val isWaitingForClass: Boolean = false,
     val hasMeetingEndedText: Boolean = false,
-    val modalBlocking: Boolean = false
+    val modalBlocking: Boolean = false,
+    val sessionDetailsOpen: Boolean = false
 ) {
     companion object {
         fun fromJson(rawJson: String?): BbbRoomInspection {
@@ -129,7 +130,8 @@ data class BbbRoomInspection(
                     visibleSnippet = obj.optString("visibleSnippet", ""),
                     isWaitingForClass = obj.optBoolean("isWaitingForClass", false),
                     hasMeetingEndedText = obj.optBoolean("hasMeetingEndedText", false),
-                    modalBlocking = obj.optBoolean("modalBlocking", false)
+                    modalBlocking = obj.optBoolean("modalBlocking", false),
+                    sessionDetailsOpen = obj.optBoolean("sessionDetailsOpen", false)
                 )
             }.getOrDefault(BbbRoomInspection())
         }
