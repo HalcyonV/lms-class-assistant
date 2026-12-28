@@ -369,15 +369,26 @@ class ClassSchedulerAndAuditTest {
         assertEquals(1, shadowAm.scheduledAlarms.size)
         assertFalse(ClassScheduler.cancelWakeUpTest(context))
 
-        // Outcome persistence survives refreshWakeTestSnapshot
+        // Terminal CANCELLED status must never be overwritten
         ClassScheduler.recordWakeTestOutcome(
             context = context,
             status = com.example.scheduler.WakeTestStatus.SUCCEEDED,
-            detailFa = "موفق: تست کامل شد"
+            detailFa = "باید رد شود"
         )
+        assertEquals(com.example.scheduler.WakeTestStatus.CANCELLED, ClassScheduler.refreshWakeTestSnapshot(context).status)
+
+        // Outcome persistence survives refreshWakeTestSnapshot on a fresh run
+        val freshRun = ClassScheduler.scheduleWakeUpTest(context)
+        assertTrue(ClassScheduler.tryRecordWakeTestOutcome(
+            context = context,
+            runId = freshRun.runId,
+            status = com.example.scheduler.WakeTestStatus.SUCCEEDED,
+            detailFa = "موفق: تست کامل شد"
+        ))
         val reloaded = ClassScheduler.refreshWakeTestSnapshot(context)
         assertEquals(com.example.scheduler.WakeTestStatus.SUCCEEDED, reloaded.status)
         assertEquals("موفق: تست کامل شد", reloaded.detailFa)
+        ClassScheduler.cancelWakeUpTest(context)
     }
 
     @Test

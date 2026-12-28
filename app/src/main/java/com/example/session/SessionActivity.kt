@@ -161,11 +161,17 @@ class SessionActivity : ComponentActivity() {
 
     private var lastLoadedUrlInFactory = ""
     private var loadStartedMillis = 0L
+    private var bbbTimerResetOnFirstUrl = false
+    private var bbbEmptyReloadDone = false
+    private var offlinePausedSinceMillis = 0L
+    private var totalOfflinePausedMillis = 0L
     private var pageFinishedOnce = false
     private var audioAttempts = 0
     private var lastAudioTapMillis = 0L
     private var lastGreetingAttemptMillis = 0L
+    private var greetingAttempts = 0
     private var chatSendInFlight = false
+    private var chatPanelOpeningInFlight = false
     private var chatPanelAutoOpenedOnce = false
     private val pendingAutoMessages = ArrayDeque<QueuedAutoMessage>()
     private var sessionDetailsDismissInFlight = false
@@ -177,6 +183,8 @@ class SessionActivity : ComponentActivity() {
     private var lastWaitingSessionRenewMillis = 0L
     private var waitingSessionRenewInFlight = false
     private var waitingSessionRenewJob: Job? = null
+    private var wakeTestRunId: String = ""
+    private var wakeTestStartedAtMillis: Long = 0L
     private var wakeTestAudioDone = false
     private var wakeTestModalClosed = false
     private var wakeTestModalSawNone = false
@@ -223,6 +231,7 @@ class SessionActivity : ComponentActivity() {
         startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+        wakeTestRunId = intent.getStringExtra(ClassScheduler.EXTRA_WAKE_TEST_RUN_ID).orEmpty()
         val app = application as LmsAssistantApp
         sourceDateLabel = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
         userDisplayName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME)
@@ -329,6 +338,10 @@ class SessionActivity : ComponentActivity() {
                                 if (lastWaitingReloadMillis == 0L) lastWaitingReloadMillis = monotonicNow
                                 if (lastWaitingSessionRenewMillis == 0L) lastWaitingSessionRenewMillis = monotonicNow
                                 loadStartedMillis = 0L
+                                bbbTimerResetOnFirstUrl = false
+                                bbbEmptyReloadDone = false
+                                offlinePausedSinceMillis = 0L
+                                totalOfflinePausedMillis = 0L
                                 lastConsoleError = ""
                                 showLoadingOverlayState.value = false
                                 showTopProgressState.value = false
@@ -402,6 +415,10 @@ class SessionActivity : ComponentActivity() {
                                 lastWaitingReloadMillis = 0L
                                 lastWaitingSessionRenewMillis = 0L
                                 loadStartedMillis = monotonicNow
+                                bbbTimerResetOnFirstUrl = false
+                                bbbEmptyReloadDone = false
+                                totalOfflinePausedMillis = 0L
+                                offlinePausedSinceMillis = if (isNetworkOfflineState.value) monotonicNow else 0L
                                 updateEntryStep(SessionStepStatus.IN_PROGRESS)
                             }
 
@@ -447,7 +464,32 @@ class SessionActivity : ComponentActivity() {
                                 showTopProgressState.value = false
                             }
 
-                            if (!inspection.inMeeting && loadStartedMillis > 0L && monotonicNow - loadStartedMillis >= 55_000L) {
+                            val effectiveLoadElapsed = SessionStage4Rules.effectiveElapsedMillis(
+                                startedAtMillis = loadStartedMillis,
+                                nowMillis = monotonicNow,
+                                totalPausedMillis = totalOfflinePausedMillis,
+                                pausedSinceMillis = offlinePausedSinceMillis
+                            )
+                            if (!isNetworkOfflineState.value &&
+                                !inspection.inMeeting &&
+                                SessionStage4Rules.shouldReloadEmptyInteractiveBbb(
+                                    effectiveElapsedMillis = effectiveLoadElapsed,
+                                    readyState = inspection.readyState,
+                                    childCount = inspection.childCount,
+                                    alreadyReloaded = bbbEmptyReloadDone
+                                )
+                            ) {
+                                bbbEmptyReloadDone = true
+                                logEvent(LogCategory.SESSION, "صفحه بیگ‌بلوباتن پس از ۳۰ ثانیه در وضعیت interactive خالی ماند؛ یک‌بار بارگذاری مجدد انجام می‌شود.")
+                                wv.reload()
+                                continue
+                            }
+
+                            if (!isNetworkOfflineState.value &&
+                                !inspection.inMeeting &&
+                                loadStartedMillis > 0L &&
+                                effectiveLoadElapsed >= SessionStage4Rules.BBB_LOADING_TIMEOUT_MILLIS
+                            ) {
                                 val uaMajor = Regex("Chrome/(\\d+)\\.").find(appliedUserAgent)?.groupValues?.getOrNull(1) ?: "?"
                                 val diagLine = buildString {
                                     append("وضعیت DOM: ${inspection.readyState.ifBlank { "نامشخص" }}")
@@ -461,7 +503,7 @@ class SessionActivity : ComponentActivity() {
                                     if (inspection.visibleSnippet.isNotBlank()) append(" | متن صفحه: ${inspection.visibleSnippet.take(80)}")
                                 }
                                 val headline = if (inspection.bodyTextLen == 0 && inspection.childCount == 0) {
-                                    "صفحه جلسه پس از ۵۵ ثانیه خالی ماند.\n$diagLine"
+                                    "صفحه جلسه پس از ۸۰ ثانیه خالی ماند.\n$diagLine"
                                 } else {
                                     "رابط اتاق بیگ‌بلوباتن کامل بارگذاری نشد.\n$diagLine"
                                 }
@@ -471,6 +513,43 @@ class SessionActivity : ComponentActivity() {
                                     url = activeUrl
                                 )
                                 continue
+                            }
+
+                            if (isWakeTestSession() && !wakeTestOutcomeRecorded) {
+                                val greetingExhausted = !wakeTestGreetingSent &&
+                                    !chatSendInFlight &&
+                                    greetingAttempts >= SessionStage4Rules.MAX_GREETING_ATTEMPTS &&
+                                    monotonicNow - lastGreetingAttemptMillis >= 8_000L
+                                val audioExhausted = !wakeTestAudioDone &&
+                                    progressState.value.audioStatus == SessionStepStatus.FAILED &&
+                                    audioAttempts >= SessionStage4Rules.MAX_AUDIO_CLICK_ATTEMPTS
+                                if (SessionStage4Rules.shouldRecordWakeTestTimeoutFailure(
+                                        startedAtMillis = wakeTestStartedAtMillis,
+                                        nowMillis = monotonicNow,
+                                        greetingAttemptsExhausted = greetingExhausted,
+                                        audioAttemptsExhausted = audioExhausted
+                                    )
+                                ) {
+                                    wakeTestOutcomeRecorded = true
+                                    val detail = if (greetingExhausted || audioExhausted) {
+                                        "حداکثر تلاش‌ها برای تکمیل تست به پایان رسید (صوت: ${if (wakeTestAudioDone) "وصل" else "ناقص"} | سلام: ${if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد"})."
+                                    } else {
+                                        "زمان مجاز تست (۶۵ ثانیه) به پایان رسید (صوت: ${if (wakeTestAudioDone) "وصل" else "ناقص"} | سلام: ${if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد"})."
+                                    }
+                                    ClassScheduler.tryRecordWakeTestOutcome(
+                                        context = this@SessionActivity,
+                                        runId = wakeTestRunId,
+                                        status = WakeTestStatus.FAILED,
+                                        detailFa = detail
+                                    )
+                                    logEvent(LogCategory.ERROR, "نتیجه تست بیدار شدن: $detail")
+                                    failSession(
+                                        step = "مهلت تست بیدار شدن",
+                                        message = detail,
+                                        url = activeUrl
+                                    )
+                                    continue
+                                }
                             }
 
                             if (!detectedBbbDom && !onBbbByUrl) continue
@@ -511,13 +590,14 @@ class SessionActivity : ComponentActivity() {
                                         chatInputVisible = inspection.chatInputVisible,
                                         chatSendInFlight = chatSendInFlight,
                                         audioReadyForModalDismiss = audioReadyForModalDismiss,
-                                        needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell
+                                        needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell,
+                                        modalBlocking = inspection.modalBlocking,
+                                        chatPanelOpeningInFlight = chatPanelOpeningInFlight
                                     )
                                 ) {
-                                    chatPanelAutoOpenedOnce = true
                                     lifecycleScope.launch {
                                         if (webViewRef === wv) {
-                                            ensureMobileChatPanelOpen(wv)
+                                            ensureMobileChatPanelOpen(wv, markAutoOpenedOnSuccess = true)
                                         }
                                     }
                                 }
@@ -527,14 +607,25 @@ class SessionActivity : ComponentActivity() {
                                     isLateJoin = OngoingSessionPolicy.isLateJoin(startTimeMillis, serverNow)
                                 }
 
+                                val canSendGreetingNow = SessionStage4Rules.canAttemptGreeting(
+                                    alreadySent = greetingSentFlag,
+                                    chatSendInFlight = chatSendInFlight,
+                                    modalBlocking = inspection.modalBlocking,
+                                    audioReady = audioReadyForModalDismiss,
+                                    greetingAttempts = greetingAttempts,
+                                    lastAttemptMillis = lastGreetingAttemptMillis,
+                                    nowMillis = monotonicNow
+                                )
+
                                 if (isWakeTestSession()) {
-                                    if (!greetingSentFlag && !chatSendInFlight && monotonicNow - lastGreetingAttemptMillis >= 8_000L) {
+                                    if (canSendGreetingNow) {
                                         lastGreetingAttemptMillis = monotonicNow
+                                        greetingAttempts++
                                         sendAutoMessageWithPanelOpen(
                                             kind = ActiveMessageKind.GREETING,
                                             text = greetingSettings.sanitizedMessageText,
                                             reason = "تست بیدار شدن",
-                                            allowAutoOpenPanel = true
+                                            allowAutoOpenPanel = !chatPanelAutoOpenedOnce
                                         )
                                     }
                                 } else if (!greetingSentFlag && !chatSendInFlight) {
@@ -545,20 +636,19 @@ class SessionActivity : ComponentActivity() {
                                         alreadySent = greetingSentFlag
                                     )) {
                                         is TimeAwareChatAction.AutoSend -> {
-                                            if (monotonicNow - lastGreetingAttemptMillis >= 8_000L) {
+                                            if (canSendGreetingNow) {
                                                 lastGreetingAttemptMillis = monotonicNow
-                                                val allowAutoOpen = !chatPanelAutoOpenedOnce
-                                                if (allowAutoOpen) chatPanelAutoOpenedOnce = true
+                                                greetingAttempts++
                                                 sendAutoMessageWithPanelOpen(
                                                     kind = ActiveMessageKind.GREETING,
                                                     text = action.text,
                                                     reason = action.reason,
-                                                    allowAutoOpenPanel = allowAutoOpen
+                                                    allowAutoOpenPanel = !chatPanelAutoOpenedOnce
                                                 )
                                             }
                                         }
                                         is TimeAwareChatAction.RequestConfirmation -> {
-                                            if (audioReadyForModalDismiss) {
+                                            if (audioReadyForModalDismiss && !inspection.modalBlocking) {
                                                 chatConfirmController.request(
                                                     kind = ConfirmMessageKind.GREETING,
                                                     eventKey = "greeting|$classId",
@@ -667,6 +757,8 @@ class SessionActivity : ComponentActivity() {
                                             ) {
                                                 lastLoadedUrlInFactory = joinUrl
                                                 loadStartedMillis = monotonicNowMillis()
+                                                totalOfflinePausedMillis = 0L
+                                                offlinePausedSinceMillis = if (isNetworkOfflineState.value) loadStartedMillis else 0L
                                                 loadUrl(joinUrl)
                                             }
                                         }
@@ -678,6 +770,8 @@ class SessionActivity : ComponentActivity() {
                                         ) {
                                             lastLoadedUrlInFactory = joinUrl
                                             loadStartedMillis = monotonicNowMillis()
+                                            totalOfflinePausedMillis = 0L
+                                            offlinePausedSinceMillis = if (isNetworkOfflineState.value) loadStartedMillis else 0L
                                             wv.loadUrl(joinUrl)
                                         }
                                     }
@@ -903,10 +997,19 @@ class SessionActivity : ComponentActivity() {
         startTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_START_TIME, 0L)
         endTimeMillis = intent.getLongExtra(ClassScheduler.EXTRA_END_TIME, 0L)
         isManualMode = intent.getBooleanExtra(ClassScheduler.EXTRA_MANUAL_MODE, false)
+        wakeTestRunId = intent.getStringExtra(ClassScheduler.EXTRA_WAKE_TEST_RUN_ID).orEmpty()
         isLateJoin = resolveIsLateJoin(intent, startTimeMillis, app.container.lmsClient.serverClock)
         farewellCounter = FarewellChatCounter()
         greetingSentFlag = false
         farewellSentFlag = false
+        greetingAttempts = 0
+        chatPanelOpeningInFlight = false
+        chatPanelAutoOpenedOnce = false
+        bbbTimerResetOnFirstUrl = false
+        bbbEmptyReloadDone = false
+        offlinePausedSinceMillis = 0L
+        totalOfflinePausedMillis = 0L
+        wakeTestStartedAtMillis = 0L
         joinedSessionAtMillis = null
         lastSentMessageNorm = ""
         lastSentMessageAtMillis = 0L
@@ -940,7 +1043,8 @@ class SessionActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isWakeTestSession() &&
+        if (isFinishing &&
+            isWakeTestSession() &&
             !sessionClosedCleanly &&
             !wakeTestOutcomeRecorded &&
             ClassScheduler.wakeTestFlow.value.status == WakeTestStatus.FIRED
@@ -961,7 +1065,12 @@ class SessionActivity : ComponentActivity() {
                 append(if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد")
                 append(").")
             }
-            ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.FAILED, detail)
+            ClassScheduler.tryRecordWakeTestOutcome(
+                context = this,
+                runId = wakeTestRunId,
+                status = WakeTestStatus.FAILED,
+                detailFa = detail
+            )
             val app = applicationContext as? LmsAssistantApp
             val title = classTitle
             CoroutineScope(Dispatchers.IO).launch {
@@ -996,12 +1105,17 @@ class SessionActivity : ComponentActivity() {
         val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
         val currentlyConnected = activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         isNetworkOfflineState.value = !currentlyConnected
+        offlinePausedSinceMillis = if (!currentlyConnected) monotonicNowMillis() else 0L
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 runOnUiThread {
                     val wasOffline = isNetworkOfflineState.value
                     isNetworkOfflineState.value = false
+                    if (offlinePausedSinceMillis > 0L) {
+                        totalOfflinePausedMillis += (monotonicNowMillis() - offlinePausedSinceMillis).coerceAtLeast(0L)
+                        offlinePausedSinceMillis = 0L
+                    }
                     if (wasOffline) {
                         logEvent(LogCategory.SESSION, "اتصال اینترنت برقرار شد؛ در حال بررسی جلسه و صوت تنها شنونده...")
                         audioAttempts = 0
@@ -1023,6 +1137,9 @@ class SessionActivity : ComponentActivity() {
                     val active = connectivityManager?.getNetworkCapabilities(connectivityManager?.activeNetwork)
                     val stillOnline = active?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
                     if (!stillOnline) {
+                        if (offlinePausedSinceMillis == 0L) {
+                            offlinePausedSinceMillis = monotonicNowMillis()
+                        }
                         isNetworkOfflineState.value = true
                         logEvent(LogCategory.ERROR, "اتصال اینترنت قطع شد؛ منتظر بازگشت شبکه (بدون خروج از کلاس).")
                         ClassAssistantService.updateStatus(
@@ -1115,12 +1232,27 @@ class SessionActivity : ComponentActivity() {
             return
         }
 
-        val now = monotonicNowMillis()
-        if (now - lastAudioTapMillis < 3_000L) return
+        if (inspection.audioState == "connecting") {
+            showAudioRetryState.value = false
+            if (progressState.value.audioStatus != SessionStepStatus.IN_PROGRESS) {
+                updateAudioStep(SessionStepStatus.IN_PROGRESS)
+            }
+            return
+        }
 
-        if (audioAttempts >= 6) {
+        val now = monotonicNowMillis()
+        if (audioAttempts >= SessionStage4Rules.MAX_AUDIO_CLICK_ATTEMPTS) {
             updateAudioStep(SessionStepStatus.FAILED)
             showAudioRetryState.value = true
+            return
+        }
+        if (!SessionStage4Rules.shouldClickAudio(
+                audioState = inspection.audioState,
+                audioAttempts = audioAttempts,
+                lastAudioTapMillis = lastAudioTapMillis,
+                nowMillis = now
+            )
+        ) {
             return
         }
 
@@ -1138,6 +1270,10 @@ class SessionActivity : ComponentActivity() {
                         wakeTestAudioDone = true
                         maybeRecordWakeTestSuccess()
                     }
+                }
+                "connecting" -> {
+                    showAudioRetryState.value = false
+                    updateAudioStep(SessionStepStatus.IN_PROGRESS)
                 }
                 "clicked_listen_only" -> {
                     logEvent(LogCategory.SESSION, "گزینه «تنها شنونده» زده شد؛ در حال تأیید اتصال...")
@@ -1157,7 +1293,17 @@ class SessionActivity : ComponentActivity() {
         updateAudioStep(SessionStepStatus.IN_PROGRESS)
         wv.evaluateJavascript(BbbAutomationScripts.TRY_JOIN_LISTEN_ONLY_JS) { raw ->
             when (raw?.trim('"').orEmpty()) {
-                "already_connected" -> updateAudioStep(SessionStepStatus.DONE)
+                "already_connected" -> {
+                    updateAudioStep(SessionStepStatus.DONE)
+                    if (isWakeTestSession()) {
+                        wakeTestAudioDone = true
+                        maybeRecordWakeTestSuccess()
+                    }
+                }
+                "connecting" -> {
+                    showAudioRetryState.value = false
+                    updateAudioStep(SessionStepStatus.IN_PROGRESS)
+                }
                 "clicked_listen_only" -> logEvent(LogCategory.SESSION, "تلاش مجدد صوت: «تنها شنونده» زده شد.")
                 "clicked_join_audio" -> logEvent(LogCategory.SESSION, "تلاش مجدد صوت: «پیوستن به صوت جلسه» زده شد.")
                 else -> {
@@ -1282,32 +1428,74 @@ class SessionActivity : ComponentActivity() {
             else -> "بررسی پنجره جزئیات ادامه یافت"
         }
         val detail = "موفق: گوشی بیدار شد، وارد جلسه تست LMS شد، صوت تنها شنونده وصل شد، $modalNote و سلام ارسال شد."
-        ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.SUCCEEDED, detail)
+        ClassScheduler.tryRecordWakeTestOutcome(
+            context = this,
+            runId = wakeTestRunId,
+            status = WakeTestStatus.SUCCEEDED,
+            detailFa = detail
+        )
         logEvent(LogCategory.SESSION, "نتیجه تست بیدار شدن: $detail")
     }
 
     /**
-     * Opens the mobile BBB Public Chat side panel step-by-step if collapsed,
-     * then returns true once #message-input is visible and ready.
+     * Opens the mobile BBB Public Chat side panel step-by-step if collapsed
+     * (toggle drawer -> public chat under پیام‌ها -> verify input visible),
+     * guarded against re-entry via [chatPanelOpeningInFlight].
+     * Sets [chatPanelAutoOpenedOnce] ONLY after verified success when [markAutoOpenedOnSuccess] is true.
      */
-    private suspend fun ensureMobileChatPanelOpen(wv: WebView): Boolean {
-        val app = application as LmsAssistantApp
-        repeat(4) {
-            val res = evalJsString(wv, BbbAutomationScripts.OPEN_CHAT_PANEL_JS)
-            if (res == "already_open") {
+    private suspend fun ensureMobileChatPanelOpen(
+        wv: WebView,
+        markAutoOpenedOnSuccess: Boolean = false
+    ): Boolean {
+        if (chatPanelOpeningInFlight) return false
+        chatPanelOpeningInFlight = true
+        try {
+            val app = application as LmsAssistantApp
+            repeat(5) {
+                val res = evalJsString(wv, BbbAutomationScripts.OPEN_CHAT_PANEL_JS)
+                when (res) {
+                    "already_open" -> {
+                        if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
+                        wv.evaluateJavascript(
+                            BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                            null
+                        )
+                        return true
+                    }
+                    "modal_blocking", "not_found" -> {
+                        return false
+                    }
+                    "clicked_users_drawer" -> {
+                        delay(550L)
+                    }
+                    "clicked_public_chat" -> {
+                        delay(550L)
+                        if (evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready") {
+                            if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
+                            wv.evaluateJavascript(
+                                BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
+                                null
+                            )
+                            return true
+                        }
+                    }
+                    else -> {
+                        delay(350L)
+                    }
+                }
+            }
+            val ready = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
+            if (ready) {
+                if (markAutoOpenedOnSuccess) chatPanelAutoOpenedOnce = true
                 wv.evaluateJavascript(
                     BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
                     null
                 )
-                return true
             }
-            if (res == "clicked_users_drawer" || res == "clicked_public_chat") {
-                delay(550L)
-            } else {
-                delay(350L)
-            }
+            return ready
+        } finally {
+            chatPanelOpeningInFlight = false
         }
-        return evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
     }
 
     /**
@@ -1320,7 +1508,7 @@ class SessionActivity : ComponentActivity() {
         allowAutoOpenPanel: Boolean = true
     ): String {
         val panelOpened = if (allowAutoOpenPanel) {
-            ensureMobileChatPanelOpen(wv)
+            ensureMobileChatPanelOpen(wv, markAutoOpenedOnSuccess = true)
         } else {
             evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS) == "ready"
         }
@@ -1479,6 +1667,12 @@ class SessionActivity : ComponentActivity() {
         lastWaitingReloadMillis = 0L
         lastWaitingSessionRenewMillis = 0L
         loadStartedMillis = 0L
+        bbbTimerResetOnFirstUrl = false
+        bbbEmptyReloadDone = false
+        offlinePausedSinceMillis = 0L
+        totalOfflinePausedMillis = 0L
+        greetingAttempts = 0
+        chatPanelOpeningInFlight = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -1515,6 +1709,12 @@ class SessionActivity : ComponentActivity() {
         lastWaitingReloadMillis = 0L
         lastWaitingSessionRenewMillis = 0L
         loadStartedMillis = 0L
+        bbbTimerResetOnFirstUrl = false
+        bbbEmptyReloadDone = false
+        offlinePausedSinceMillis = 0L
+        totalOfflinePausedMillis = 0L
+        greetingAttempts = 0
+        chatPanelOpeningInFlight = false
         retryGenerationState.value += 1
         applyLockScreenWakeFlags()
         lifecycleScope.launch {
@@ -1529,6 +1729,8 @@ class SessionActivity : ComponentActivity() {
         waitingSessionRenewJob = null
         waitingSessionRenewInFlight = false
         waitingStoppedState.value = false
+        greetingAttempts = 0
+        chatPanelOpeningInFlight = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -1553,7 +1755,12 @@ class SessionActivity : ComponentActivity() {
             } else {
                 wakeTestOutcomeRecorded = true
                 val detail = "اتاق تست پیش از تکمیل مراحل پایان یافت ($reasonFa | صوت: ${if (wakeTestAudioDone) "وصل" else "ناقص"} | سلام: ${if (wakeTestGreetingSent) "ارسال شد" else "ارسال نشد"})."
-                ClassScheduler.recordWakeTestOutcome(this, WakeTestStatus.FAILED, detail)
+                ClassScheduler.tryRecordWakeTestOutcome(
+                    context = this,
+                    runId = wakeTestRunId,
+                    status = WakeTestStatus.FAILED,
+                    detailFa = detail
+                )
             }
         }
 
@@ -1697,6 +1904,8 @@ class SessionActivity : ComponentActivity() {
         waitingSessionRenewJob = null
         waitingSessionRenewInFlight = false
         waitingStoppedState.value = false
+        greetingAttempts = 0
+        chatPanelOpeningInFlight = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -1724,8 +1933,9 @@ class SessionActivity : ComponentActivity() {
         val safeUrl = BbbWebViewConfig.redactSensitiveUrl(url)
         if (isWakeTestSession() && !wakeTestOutcomeRecorded) {
             wakeTestOutcomeRecorded = true
-            ClassScheduler.recordWakeTestOutcome(
+            ClassScheduler.tryRecordWakeTestOutcome(
                 context = this,
+                runId = wakeTestRunId,
                 status = WakeTestStatus.FAILED,
                 detailFa = "ناموفق در مرحله «$step»: $message"
             )
@@ -1831,13 +2041,11 @@ class SessionActivity : ComponentActivity() {
 
         when (policyAction) {
             is TimeAwareChatAction.AutoSend -> {
-                val allowAutoOpen = !chatPanelAutoOpenedOnce
-                if (allowAutoOpen) chatPanelAutoOpenedOnce = true
                 sendAutoMessageWithPanelOpen(
                     kind = ActiveMessageKind.FAREWELL,
                     text = policyAction.text,
                     reason = policyAction.reason,
-                    allowAutoOpenPanel = allowAutoOpen
+                    allowAutoOpenPanel = !chatPanelAutoOpenedOnce
                 )
             }
             is TimeAwareChatAction.RequestConfirmation -> {
@@ -2045,6 +2253,14 @@ class SessionActivity : ComponentActivity() {
                 if (!url.isNullOrBlank()) {
                     currentUrlState.value = url
                     if (isBigBlueButtonUrl(url)) {
+                        if (!bbbTimerResetOnFirstUrl) {
+                            val now = monotonicNowMillis()
+                            bbbTimerResetOnFirstUrl = true
+                            bbbEmptyReloadDone = false
+                            loadStartedMillis = now
+                            totalOfflinePausedMillis = 0L
+                            offlinePausedSinceMillis = if (isNetworkOfflineState.value) now else 0L
+                        }
                         loadingTitleState.value = "در حال بارگذاری بیگ‌بلوباتن..."
                         loadingDetailState.value = "اتصال به اسلاید، کاربران و چت"
                     } else {
@@ -2210,13 +2426,19 @@ class SessionActivity : ComponentActivity() {
         waitingSessionRenewInFlight = false
         pageFinishedOnce = false
         lastLoadedUrlInFactory = ""
+        bbbTimerResetOnFirstUrl = false
+        bbbEmptyReloadDone = false
+        totalOfflinePausedMillis = 0L
+        offlinePausedSinceMillis = if (isNetworkOfflineState.value) monotonicNowMillis() else 0L
         audioAttempts = 0
         lastAudioTapMillis = 0L
         lastGreetingAttemptMillis = 0L
+        greetingAttempts = 0
         lastSentMessageNorm = ""
         lastSentMessageAtMillis = 0L
         joinedSessionAtMillis = null
         chatSendInFlight = false
+        chatPanelOpeningInFlight = false
         chatPanelAutoOpenedOnce = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
@@ -2228,6 +2450,7 @@ class SessionActivity : ComponentActivity() {
         waitingStoppedState.value = false
         completedReasonState.value = null
         sessionDetailsDismissInFlight = false
+        wakeTestStartedAtMillis = 0L
         wakeTestAudioDone = false
         wakeTestModalClosed = false
         wakeTestModalSawNone = false
@@ -2268,8 +2491,10 @@ class SessionActivity : ComponentActivity() {
         farewellCounter = FarewellChatCounter(initialFarewellSent = closeDone)
         chatConfirmController.reset(greetingAlreadySent = greetDone, farewellAlreadySent = closeDone)
         if (isWakeTestSession()) {
-            ClassScheduler.recordWakeTestOutcome(
+            wakeTestStartedAtMillis = monotonicNowMillis()
+            ClassScheduler.tryRecordWakeTestOutcome(
                 context = this,
+                runId = wakeTestRunId,
                 status = WakeTestStatus.FIRED,
                 detailFa = "صفحه جلسه تست باز شد؛ در حال ورود، اتصال صوت تنها شنونده، بستن جزئیات جلسه و ارسال سلام..."
             )
@@ -2340,6 +2565,8 @@ class SessionActivity : ComponentActivity() {
             SessionStatus.ACTIVE_LISTENING
         )
         loadStartedMillis = monotonicNowMillis()
+        totalOfflinePausedMillis = 0L
+        offlinePausedSinceMillis = if (isNetworkOfflineState.value) loadStartedMillis else 0L
         val existingWv = webViewRef
         readyToLoadState.value = true
         if (existingWv != null && existingWv.isAttachedToWindow) {
@@ -2369,6 +2596,13 @@ internal object SessionStage4Rules {
     const val MAX_WAITING_WITH_END_MILLIS = 90 * 60_000L
     const val MAX_WAITING_NO_END_MILLIS = 60 * 60_000L
     const val ECHO_GUARD_MILLIS = 8_000L
+    const val MAX_GREETING_ATTEMPTS = 4
+    const val GREETING_MIN_INTERVAL_MILLIS = 8_000L
+    const val AUDIO_CLICK_MIN_INTERVAL_MILLIS = 8_000L
+    const val MAX_AUDIO_CLICK_ATTEMPTS = 6
+    const val BBB_EMPTY_RELOAD_MILLIS = 30_000L
+    const val BBB_LOADING_TIMEOUT_MILLIS = 80_000L
+    const val WAKE_TEST_TIMEOUT_MILLIS = 65_000L
 
     fun buildWaitingStatusLabel(waitedMinutes: Int): String =
         "منتظر فعال شدن کلاس توسط استاد... (${waitedMinutes.coerceAtLeast(0)} دقیقه)"
@@ -2414,11 +2648,80 @@ internal object SessionStage4Rules {
         chatInputVisible: Boolean,
         chatSendInFlight: Boolean,
         audioReadyForModalDismiss: Boolean,
-        needPanelForGreetingOrFarewell: Boolean
+        needPanelForGreetingOrFarewell: Boolean,
+        modalBlocking: Boolean = false,
+        chatPanelOpeningInFlight: Boolean = false
     ): Boolean {
         if (alreadyAutoOpenedOnce) return false
+        if (modalBlocking || chatPanelOpeningInFlight) return false
         if (chatInputVisible || chatSendInFlight || !audioReadyForModalDismiss) return false
         return needPanelForGreetingOrFarewell
+    }
+
+    fun canAttemptGreeting(
+        alreadySent: Boolean,
+        chatSendInFlight: Boolean,
+        modalBlocking: Boolean,
+        audioReady: Boolean,
+        greetingAttempts: Int,
+        lastAttemptMillis: Long,
+        nowMillis: Long
+    ): Boolean {
+        if (alreadySent || chatSendInFlight || modalBlocking || !audioReady) return false
+        if (greetingAttempts >= MAX_GREETING_ATTEMPTS) return false
+        if (lastAttemptMillis > 0L && nowMillis - lastAttemptMillis < GREETING_MIN_INTERVAL_MILLIS) return false
+        return true
+    }
+
+    fun shouldClickAudio(
+        audioState: String,
+        audioAttempts: Int,
+        lastAudioTapMillis: Long,
+        nowMillis: Long
+    ): Boolean {
+        if (audioState == "connected_listen_only" || audioState == "connecting") return false
+        if (audioAttempts >= MAX_AUDIO_CLICK_ATTEMPTS) return false
+        if (lastAudioTapMillis > 0L && nowMillis - lastAudioTapMillis < AUDIO_CLICK_MIN_INTERVAL_MILLIS) return false
+        return true
+    }
+
+    fun effectiveElapsedMillis(
+        startedAtMillis: Long,
+        nowMillis: Long,
+        totalPausedMillis: Long,
+        pausedSinceMillis: Long
+    ): Long {
+        if (startedAtMillis <= 0L) return 0L
+        val activePause = if (pausedSinceMillis > 0L) {
+            (nowMillis - pausedSinceMillis).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val rawElapsed = (nowMillis - startedAtMillis).coerceAtLeast(0L)
+        return (rawElapsed - totalPausedMillis.coerceAtLeast(0L) - activePause).coerceAtLeast(0L)
+    }
+
+    fun shouldReloadEmptyInteractiveBbb(
+        effectiveElapsedMillis: Long,
+        readyState: String,
+        childCount: Int,
+        alreadyReloaded: Boolean
+    ): Boolean {
+        if (alreadyReloaded) return false
+        if (effectiveElapsedMillis < BBB_EMPTY_RELOAD_MILLIS) return false
+        return readyState == "interactive" && childCount <= 1
+    }
+
+    fun shouldRecordWakeTestTimeoutFailure(
+        startedAtMillis: Long,
+        nowMillis: Long,
+        greetingAttemptsExhausted: Boolean,
+        audioAttemptsExhausted: Boolean,
+        timeoutMillis: Long = WAKE_TEST_TIMEOUT_MILLIS
+    ): Boolean {
+        if (greetingAttemptsExhausted || audioAttemptsExhausted) return true
+        if (startedAtMillis <= 0L) return false
+        return (nowMillis - startedAtMillis).coerceAtLeast(0L) >= timeoutMillis
     }
 
     fun isEchoMessage(

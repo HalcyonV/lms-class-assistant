@@ -837,6 +837,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setOperationMode(mode: OperationMode) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.operationMode == mode) return@launch
             container.settingsStore.setOperationMode(mode)
             val sessions = container.repository.getLiveSessions()
             val autoJoin = (mode == OperationMode.FULL_AUTO)
@@ -858,6 +860,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setGreetingEnabled(enabled: Boolean) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingEnabled == enabled &&
+                current.greetingSettings.mode == (if (enabled) ChatMessageMode.AUTO else ChatMessageMode.OFF)
+            ) return@launch
             container.settingsStore.setGreetingEnabled(enabled)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -868,6 +874,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setGreetingMode(mode: ChatMessageMode) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingSettings.mode == mode &&
+                current.greetingEnabled == (mode != ChatMessageMode.OFF)
+            ) return@launch
             container.settingsStore.setGreetingMode(mode)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -880,6 +890,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingSettings.sanitizedMessageText == cleaned) return@launch
             container.settingsStore.setGreetingMessageText(cleaned)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -891,6 +903,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setGreetingAutoWindowMinutes(minutes: Int) {
         val snapped = com.example.domain.GreetingSettings.snapAutoWindowMinutes(minutes)
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingSettings.sanitizedAutoWindowMinutes == snapped) return@launch
             container.settingsStore.setGreetingAutoWindowMinutes(snapped)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -903,6 +917,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val safeLateMode = if (mode == ChatMessageMode.OFF) ChatMessageMode.OFF else ChatMessageMode.CONFIRM
         val label = if (safeLateMode == ChatMessageMode.OFF) "ارسال نشود" else "با تأیید"
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingSettings.lateMode == safeLateMode) return@launch
             container.settingsStore.setGreetingLateMode(safeLateMode)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -914,6 +930,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetGreetingSettings() {
         val defaults = com.example.domain.GreetingSettings()
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.greetingSettings == defaults && current.greetingEnabled) return@launch
             container.settingsStore.setGreetingSettings(defaults)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -924,6 +942,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFarewellMode(mode: ChatMessageMode) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.farewellSettings.mode == mode) return@launch
             container.settingsStore.setFarewellMode(mode)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -934,6 +954,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFarewellSettings(settings: FarewellSettings) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.farewellSettings.mode == settings.mode &&
+                current.farewellSettings.sanitizedMessageText == settings.sanitizedMessageText &&
+                current.farewellSettings.sanitizedRequiredDistinctSenders == settings.sanitizedRequiredDistinctSenders &&
+                current.farewellSettings.sanitizedWindowSeconds == settings.sanitizedWindowSeconds
+            ) return@launch
             container.settingsStore.setFarewellSettings(settings)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -945,6 +971,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetFarewellSettings() {
         val defaults = FarewellSettings()
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.farewellSettings == defaults) return@launch
             container.settingsStore.setFarewellSettings(defaults)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -955,6 +983,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setJoinAudioEnabled(enabled: Boolean) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.joinAudioEnabled == enabled) return@launch
             container.settingsStore.setJoinAudioEnabled(enabled)
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -964,8 +994,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveParserConfig(config: CalendarParserConfig, extraBbbHost: String) {
+        val safeHost = com.example.domain.LmsUrlPolicy.normalizeAllowedHost(extraBbbHost)
+        val defaults = CalendarParserConfig()
+        val normalizedConfig = CalendarParserConfig(
+            eventRowSelector = config.eventRowSelector.trim().ifBlank { defaults.eventRowSelector },
+            titleSelector = config.titleSelector.trim().ifBlank { defaults.titleSelector },
+            linkSelector = config.linkSelector.trim().ifBlank { defaults.linkSelector },
+            dateSelector = config.dateSelector.trim().ifBlank { defaults.dateSelector }
+        )
         viewModelScope.launch {
-            container.settingsStore.updateParserConfig(config, extraBbbHost)
+            val current = container.settingsStore.getCurrent()
+            if (current.parserConfig == normalizedConfig && current.extraBbbHost == safeHost) return@launch
+            container.settingsStore.updateParserConfig(normalizedConfig, safeHost)
             container.repository.log(
                 LogCategory.SCHEDULE,
                 "تنظیمات انتخابگرهای تقویم LMS به‌روزرسانی شد."
@@ -975,8 +1015,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveQuickComments(comments: List<String>) {
+        val normalized = com.example.domain.QuickCommentsDefaults.decode(
+            com.example.domain.QuickCommentsDefaults.encode(comments)
+        )
         viewModelScope.launch {
-            container.settingsStore.saveQuickComments(comments)
+            val current = container.settingsStore.getCurrent()
+            if (current.quickComments == normalized) return@launch
+            container.settingsStore.saveQuickComments(normalized)
             container.repository.log(
                 LogCategory.SYSTEM,
                 "کامنت‌های آماده جلسه ذخیره شد."
@@ -986,6 +1031,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetQuickComments() {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.quickComments == com.example.domain.QuickCommentsDefaults.DEFAULT_COMMENTS) return@launch
             container.settingsStore.resetQuickComments()
             container.repository.log(
                 LogCategory.SYSTEM,
@@ -996,6 +1043,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setConfirmBeforeQuickComment(enabled: Boolean) {
         viewModelScope.launch {
+            val current = container.settingsStore.getCurrent()
+            if (current.confirmBeforeQuickComment == enabled) return@launch
             container.settingsStore.setConfirmBeforeQuickComment(enabled)
             container.repository.log(
                 LogCategory.SYSTEM,

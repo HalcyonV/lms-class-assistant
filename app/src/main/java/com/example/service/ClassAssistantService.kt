@@ -94,6 +94,7 @@ class ClassAssistantService : Service() {
                 val sourceDateLabel = intent.getStringExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL).orEmpty()
                 val userDisplayName = intent.getStringExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME).orEmpty()
                 val triggeredByAutoJoin = intent.getBooleanExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, false)
+                val wakeTestRunId = intent.getStringExtra(ClassScheduler.EXTRA_WAKE_TEST_RUN_ID).orEmpty()
 
                 val newState = ActiveSessionState(
                     isRunning = true,
@@ -125,8 +126,9 @@ class ClassAssistantService : Service() {
                     _activeState.value = ActiveSessionState(isRunning = false)
                     val errDetail = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}"
                     if (classId == ClassScheduler.WAKE_TEST_CLASS_ID) {
-                        ClassScheduler.recordWakeTestOutcome(
+                        ClassScheduler.tryRecordWakeTestOutcome(
                             context = this,
+                            runId = wakeTestRunId,
                             status = com.example.scheduler.WakeTestStatus.FAILED,
                             detailFa = "شروع سرویس پیش‌زمینه ناموفق بود ($errDetail)."
                         )
@@ -158,7 +160,8 @@ class ClassAssistantService : Service() {
                         isLateJoin = isLateJoin,
                         sourceDateLabel = sourceDateLabel,
                         userDisplayName = userDisplayName,
-                        triggeredByAutoJoin = triggeredByAutoJoin
+                        triggeredByAutoJoin = triggeredByAutoJoin,
+                        wakeTestRunId = wakeTestRunId
                     )
                     stopSelf()
                     return START_NOT_STICKY
@@ -190,7 +193,8 @@ class ClassAssistantService : Service() {
                     isLateJoin = isLateJoin,
                     sourceDateLabel = sourceDateLabel,
                     userDisplayName = userDisplayName,
-                    triggeredByAutoJoin = triggeredByAutoJoin
+                    triggeredByAutoJoin = triggeredByAutoJoin,
+                    wakeTestRunId = wakeTestRunId
                 )
                 val fullScreenAllowed = ClassScheduler.canUseFullScreenIntent(this)
                 if (triggeredByAutoJoin && !isManualMode) {
@@ -206,7 +210,8 @@ class ClassAssistantService : Service() {
                         isLateJoin = isLateJoin,
                         sourceDateLabel = sourceDateLabel,
                         userDisplayName = userDisplayName,
-                        triggeredByAutoJoin = true
+                        triggeredByAutoJoin = true,
+                        wakeTestRunId = wakeTestRunId
                     )
                 }
                 val directLaunched = try {
@@ -220,8 +225,9 @@ class ClassAssistantService : Service() {
                         "مجوز نمایش تمام‌صفحه خاموش است — اعلان فوری ارسال شد؛ برای باز شدن خودکار روی قفل، این مجوز را فعال کنید."
                     }
                     if (classId == ClassScheduler.WAKE_TEST_CLASS_ID && !fullScreenAllowed) {
-                        ClassScheduler.recordWakeTestOutcome(
+                        ClassScheduler.tryRecordWakeTestOutcome(
                             context = this,
+                            runId = wakeTestRunId,
                             status = com.example.scheduler.WakeTestStatus.FAILED,
                             detailFa = "باز شدن خودکار صفحه جلسه مسدود شد ($errDetail) و مجوز نمایش تمام‌صفحه خاموش است."
                         )
@@ -246,7 +252,8 @@ class ClassAssistantService : Service() {
                             messageText = "کلاس شروع شد — برای باز کردن صفحه جلسه لمس کنید.",
                             isLateJoin = isLateJoin,
                             sourceDateLabel = sourceDateLabel,
-                            userDisplayName = userDisplayName
+                            userDisplayName = userDisplayName,
+                            wakeTestRunId = wakeTestRunId
                         )
                     }
                     false
@@ -393,7 +400,8 @@ class ClassAssistantService : Service() {
             isLateJoin: Boolean = false,
             sourceDateLabel: String = "",
             userDisplayName: String = "",
-            triggeredByAutoJoin: Boolean = false
+            triggeredByAutoJoin: Boolean = false,
+            wakeTestRunId: String = ""
         ): Intent = Intent(context, SessionActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(ClassScheduler.EXTRA_CLASS_ID, classId)
@@ -406,6 +414,9 @@ class ClassAssistantService : Service() {
             putExtra(ClassScheduler.EXTRA_SOURCE_DATE_LABEL, sourceDateLabel)
             putExtra(ClassScheduler.EXTRA_USER_DISPLAY_NAME, userDisplayName)
             putExtra(ClassScheduler.EXTRA_TRIGGERED_BY_AUTO_JOIN, triggeredByAutoJoin)
+            if (wakeTestRunId.isNotBlank()) {
+                putExtra(ClassScheduler.EXTRA_WAKE_TEST_RUN_ID, wakeTestRunId)
+            }
         }
 
         fun ensureNotificationChannel(context: Context) {
@@ -455,7 +466,8 @@ class ClassAssistantService : Service() {
             isLateJoin: Boolean = false,
             sourceDateLabel: String = "",
             userDisplayName: String = "",
-            triggeredByAutoJoin: Boolean = false
+            triggeredByAutoJoin: Boolean = false,
+            wakeTestRunId: String = ""
         ): Notification {
             ensureNotificationChannel(context)
             val openIntent = buildSessionOpenIntent(
@@ -469,7 +481,8 @@ class ClassAssistantService : Service() {
                 isLateJoin = isLateJoin,
                 sourceDateLabel = sourceDateLabel,
                 userDisplayName = userDisplayName,
-                triggeredByAutoJoin = triggeredByAutoJoin
+                triggeredByAutoJoin = triggeredByAutoJoin,
+                wakeTestRunId = wakeTestRunId
             )
             val openPending = PendingIntent.getActivity(
                 context,
@@ -504,7 +517,8 @@ class ClassAssistantService : Service() {
             isLateJoin: Boolean = false,
             sourceDateLabel: String = "",
             userDisplayName: String = "",
-            triggeredByAutoJoin: Boolean = false
+            triggeredByAutoJoin: Boolean = false,
+            wakeTestRunId: String = ""
         ) {
             runCatching {
                 val notification = buildFullScreenAlarmNotification(
@@ -519,7 +533,8 @@ class ClassAssistantService : Service() {
                     isLateJoin = isLateJoin,
                     sourceDateLabel = sourceDateLabel,
                     userDisplayName = userDisplayName,
-                    triggeredByAutoJoin = triggeredByAutoJoin
+                    triggeredByAutoJoin = triggeredByAutoJoin,
+                    wakeTestRunId = wakeTestRunId
                 )
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(ALERT_NOTIFICATION_ID, notification)
@@ -542,7 +557,8 @@ class ClassAssistantService : Service() {
             isLateJoin: Boolean = false,
             sourceDateLabel: String = "",
             userDisplayName: String = "",
-            triggeredByAutoJoin: Boolean = false
+            triggeredByAutoJoin: Boolean = false,
+            wakeTestRunId: String = ""
         ) {
             postFullScreenAlarmNotification(
                 context = context,
@@ -556,7 +572,8 @@ class ClassAssistantService : Service() {
                 isLateJoin = isLateJoin,
                 sourceDateLabel = sourceDateLabel,
                 userDisplayName = userDisplayName,
-                triggeredByAutoJoin = triggeredByAutoJoin
+                triggeredByAutoJoin = triggeredByAutoJoin,
+                wakeTestRunId = wakeTestRunId
             )
         }
 

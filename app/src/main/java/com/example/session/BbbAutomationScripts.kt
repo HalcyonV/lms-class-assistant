@@ -10,30 +10,73 @@ import org.json.JSONObject
  *   2) WebChromeClient.onPermissionRequest strictly denies RESOURCE_AUDIO_CAPTURE / RESOURCE_VIDEO_CAPTURE.
  *   3) We intentionally do NOT mutate navigator.mediaDevices.getUserMedia (read-only patching breaks
  *      BigBlueButton's own webrtc-adapter startup bundle with TypeError).
- * - Never clicks Microphone, Webcam, Screen Share, Echo Test, or Leave Audio controls.
- * - Only taps "Listen only" / "تنها شنونده" or "Join audio" / "پیوستن به صوت جلسه" when enabled.
- * - Opens the mobile Public Chat side panel automatically before sending greeting or quick comments.
+ * - Never clicks Microphone, Webcam, Screen Share, Echo Test, Leave Audio, «بستن پیوستن به صدا»,
+ *   «فعالسازی صدا», or «تغییر دستگاه صوتی» controls.
+ * - Clicks «تنها شنونده» ONLY when inside the «نحوهٔ پیوستن به صدا را انتخاب کنید» audio modal.
+ * - Opens the mobile Public Chat side panel automatically before sending greeting or quick comments,
+ *   never clicking «پنهان‌سازی گپ عمومی» or private chat entries («گپ خصوصی»).
  */
 object BbbAutomationScripts {
 
     /**
-     * Inspects live BBB DOM to verify actual room entry, slides/users visibility,
-     * audio connection state (listen-only vs modal vs disconnected), chat panel state,
-     * and honest DOM diagnostics when html5client is still booting or stalled.
+     * Shared Persian/Arabic normalization helper used by ALL scripts for both page text and
+     * selector strings: maps ي/ى/ے→ی, ك→ک, ة→ه, strips Arabic diacritics (اعراب) including
+     * hamza-on-yeh U+0654 («ٔ»), removes Bidi controls, converts NBSP/ZWSP/ZWNJ to space,
+     * collapses whitespace, trims, and lowercases.
      */
-    val INSPECT_BBB_ROOM_JS: String = """
-        (function() {
-          function norm(s) {
+    private val NORM_TEXT_JS_FN: String = """
+          function normText(s) {
             return (s || '')
               .replace(/[يىے]/g, 'ی')
               .replace(/ك/g, 'ک')
               .replace(/ة/g, 'ه')
+              .replace(/[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
               .replace(/[\u00ad\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
               .replace(/[\u00a0\u200b\u200c]/g, ' ')
               .replace(/\s+/g, ' ')
               .trim()
               .toLowerCase();
           }
+          function includesNorm(haystack, needle) {
+            var n = normText(needle);
+            if (!n) return false;
+            return normText(haystack).includes(n);
+          }
+    """.trimIndent()
+
+    /**
+     * Shared public-chat-only helper that rejects private chats («گپ خصوصی», «چت خصوصی», etc.).
+     */
+    private val PRIVATE_CHAT_JS_FN: String = """
+          function isPrivateChatEl(el) {
+            if (!el) return false;
+            if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) return true;
+            var cur = el;
+            while (cur) {
+              var aria = normText((cur.getAttribute && cur.getAttribute('aria-label')) || '');
+              if (aria && (aria.includes('private chat') || aria.includes(normText('گپ خصوصی')) || aria.includes(normText('چت خصوصی')) || aria.includes(normText('گفتگوی خصوصی')))) {
+                return true;
+              }
+              cur = cur.parentElement;
+            }
+            var ownLbl = normText((el.innerText || '') + ' ' + ((el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + ((el.getAttribute && el.getAttribute('data-test')) || '') + ' ' + ((el.getAttribute && el.getAttribute('title')) || ''));
+            return ownLbl.includes('private chat') || ownLbl.includes('privatechat') ||
+                   ownLbl.includes(normText('گپ خصوصی')) ||
+                   ownLbl.includes(normText('چت خصوصی')) ||
+                   ownLbl.includes(normText('گفتگوی خصوصی'));
+          }
+    """.trimIndent()
+
+    /**
+     * Inspects live BBB DOM to verify actual room entry, slides/users visibility,
+     * audio connection state (connected_listen_only vs connecting vs modal_open vs disconnected),
+     * modal blocking state, chat panel state, and honest DOM diagnostics when html5client is still booting.
+     */
+    val INSPECT_BBB_ROOM_JS: String = """
+        (function() {
+          $NORM_TEXT_JS_FN
+          $PRIVATE_CHAT_JS_FN
+          function norm(s) { return normText(s); }
           function isVis(el) {
             if (!el) return false;
             var r = el.getBoundingClientRect();
@@ -55,6 +98,37 @@ object BbbAutomationScripts {
               return '';
             }
           }
+          function isPublicChatInputEl(el) {
+            if (!el || !isVis(el) || isPrivateChatEl(el)) return false;
+            var id = (el.id || '').toLowerCase();
+            var dt = (el.getAttribute('data-test') || '').toLowerCase();
+            var aria = norm(el.getAttribute('aria-label') || '');
+            var ph = norm(el.getAttribute('placeholder') || '');
+            return id === 'message-input' ||
+                   dt === 'messageinput' ||
+                   aria.includes(norm('ورودی پیام برای گپ گپ عمومی')) ||
+                   ph.includes(norm('پیام گپ عمومی')) ||
+                   ph.includes('chat') ||
+                   ph.includes(norm('پیام'));
+          }
+          function isAudioModalContainer(dialog) {
+            if (!dialog || !isVis(dialog)) return false;
+            var dt = (dialog.getAttribute('data-test') || '').toLowerCase();
+            if (dt === 'audiomodal') return true;
+            var t = norm((dialog.innerText || '') + ' ' + (dialog.getAttribute('aria-label') || ''));
+            return t.includes(norm('نحوهٔ پیوستن به صدا را انتخاب کنید'));
+          }
+          function isSessionDetailsModalOpen() {
+            var allBtns = document.querySelectorAll('button[aria-label]');
+            for (var m = 0; m < allBtns.length; m++) {
+              var mb = allBtns[m];
+              if (!isVis(mb)) continue;
+              if (norm(mb.getAttribute('aria-label') || '') === norm('بستن جزئیات جلسه')) {
+                return true;
+              }
+            }
+            return false;
+          }
           var bodyEl = document.body;
           var bodyText = (bodyEl ? (bodyEl.innerText || '') : '').trim();
           var nonChatText = extractNonChatText(bodyEl);
@@ -69,15 +143,36 @@ object BbbAutomationScripts {
 
           var hasSlides = !!document.querySelector('[data-test="presentationContainer"], [data-test="whiteboard"], .tl-container, svg.presentation, [id*="whiteboard"], [class*="presentation"], canvas');
           var hasUsersList = !!document.querySelector('[data-test="userList"], [data-test="userListToggleButton"], [data-test="toggleUserListButton"], [data-test="userListContent"]');
-          var chatInput = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
-          var chatInputVisible = isVis(chatInput);
 
-          var audioModal = document.querySelector('[data-test="audioModal"], [role="dialog"]');
+          var chatInputVisible = false;
+          var inputCandidates = document.querySelectorAll('#message-input, textarea, input[type="text"]');
+          for (var ci = 0; ci < inputCandidates.length; ci++) {
+            if (isPublicChatInputEl(inputCandidates[ci])) {
+              chatInputVisible = true;
+              break;
+            }
+          }
+
+          var dialogs = Array.from(document.querySelectorAll('[data-test="audioModal"], [role="dialog"]'));
           var modalOpen = false;
+          for (var di = 0; di < dialogs.length; di++) {
+            if (isAudioModalContainer(dialogs[di])) {
+              modalOpen = true;
+              break;
+            }
+          }
+          var sessionDetailsOpen = isSessionDetailsModalOpen();
+          var modalBlocking = modalOpen || sessionDetailsOpen;
+
           var audioConnectedListenOnly = false;
+          var audioConnecting = nonChatNorm.includes(norm('درحال اتصال به صدا')) || nonChatNorm.includes(norm('در حال اتصال به صدا'));
           var audioDisconnected = false;
           var chatToggleAvailable = false;
           var usersToggleAvailable = false;
+
+          if (nonChatNorm.includes(norm('شما با موفقیت به صدا متصل شدید'))) {
+            audioConnectedListenOnly = true;
+          }
 
           var buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
           for (var i = 0; i < buttons.length; i++) {
@@ -85,35 +180,41 @@ object BbbAutomationScripts {
             if (!isVis(b)) continue;
             var lbl = btnLabel(b);
             if (!lbl) continue;
-            if (lbl.includes('listen only') || lbl.includes('listenonly') || lbl.includes('تنها شنونده') || lbl.includes('فقط شنونده')) {
-              if (audioModal && audioModal.contains(b)) {
-                modalOpen = true;
-              } else {
-                modalOpen = true;
-              }
+            if (lbl.includes(norm('درحال اتصال به صدا')) || lbl.includes(norm('در حال اتصال به صدا'))) {
+              audioConnecting = true;
             }
-            if (lbl.includes('leave audio') || lbl.includes('leaveaudio') || lbl.includes('خروج از صوت') || lbl.includes('قطع صوت')) {
+            if (lbl.includes('leave audio') || lbl.includes('leaveaudio') ||
+                lbl.includes('leavelistenonly') || lbl.includes('leave listen only') ||
+                lbl.includes(norm('خروج از صوت')) || lbl.includes(norm('قطع صوت')) ||
+                lbl.includes(norm('تغییر دستگاه صوتی'))) {
               audioConnectedListenOnly = true;
             }
-            if (lbl.includes('join audio') || lbl.includes('joinaudio') || lbl.includes('پیوستن به صوت جلسه') || lbl.includes('پیوستن به صوت') || lbl.includes('اتصال صوتی')) {
+            if (lbl.includes('join audio') || lbl.includes('joinaudio') ||
+                lbl.includes(norm('پیوستن به صوت جلسه')) || lbl.includes(norm('پیوستن به صوت')) ||
+                lbl.includes(norm('فعالسازی صدا')) || lbl.includes(norm('اتصال صوتی'))) {
               audioDisconnected = true;
             }
-            if (lbl.includes('public chat') || lbl.includes('chatbutton') || lbl.includes('چت عمومی') || lbl.includes('گفتگوی عمومی') || (lbl.includes('چت') && !lbl.includes('بستن'))) {
+            if (!isPrivateChatEl(b) && !lbl.includes(norm('بستن')) && !lbl.includes(norm('پنهان‌سازی')) &&
+                (lbl.includes('public chat') || lbl.includes('chatbutton') ||
+                 lbl.includes(norm('گپ عمومی')) || lbl.includes(norm('چت عمومی')) || lbl.includes(norm('گفتگوی عمومی')))) {
               chatToggleAvailable = true;
             }
-            if (lbl.includes('userlisttoggle') || lbl.includes('toggleuserlist') || lbl.includes('toggle user list') || lbl.includes('users') || lbl.includes('کاربران') || lbl.includes('فهرست کاربران')) {
+            if (lbl.includes('userlisttoggle') || lbl.includes('toggleuserlist') || lbl.includes('toggle user list') ||
+                lbl.includes(norm('تغییر وضعیت نمایش کاربران و پیام‌ها')) ||
+                lbl.includes('users') || lbl.includes(norm('کاربران')) || lbl.includes(norm('فهرست کاربران'))) {
               usersToggleAvailable = true;
             }
           }
 
-          // Fallback check: BBB renders data-test="listenOnly" icon or status badge outside modal
-          if (!audioConnectedListenOnly && !modalOpen && !audioDisconnected) {
-            var loBadge = document.querySelector('[data-test="listenOnlyBtn"], [data-test="leaveAudio"]');
+          // Fallback check: BBB renders data-test="listenOnlyBtn", "leaveAudio", or "leaveListenOnly"
+          if (!audioConnectedListenOnly) {
+            var loBadge = document.querySelector('[data-test="listenOnlyBtn"], [data-test="leaveAudio"], [data-test="leaveListenOnly"]');
             if (loBadge && isVis(loBadge)) audioConnectedListenOnly = true;
           }
 
           var audioState = 'unknown';
           if (audioConnectedListenOnly) audioState = 'connected_listen_only';
+          else if (audioConnecting) audioState = 'connecting';
           else if (modalOpen) audioState = 'modal_open';
           else if (audioDisconnected) audioState = 'disconnected';
 
@@ -188,19 +289,20 @@ object BbbAutomationScripts {
             pageTitle: pageTitle,
             visibleSnippet: visibleSnippet,
             isWaitingForClass: isWaitingForClass,
-            hasMeetingEndedText: hasMeetingEndedText
+            hasMeetingEndedText: hasMeetingEndedText,
+            modalBlocking: modalBlocking
           });
         })();
     """.trimIndent()
 
     /**
      * Strictly finds and clicks BigBlueButton's ReactModal «جزئیات جلسه» close button
-     * using ONLY the exact selector: button[aria-label="بستن جزئیات جلسه"].
-     * Never searches generic close buttons or generic "بستن" text, and never touches
-     * the Public Chat panel, Audio Modal, or Users list drawer.
+     * matching «بستن جزئیات جلسه» via normalized comparison (preserving exact selector fast path).
+     * Never touches Public Chat panel, Audio Modal, or Users list drawer.
      */
     val DISMISS_SESSION_DETAILS_MODAL_JS: String = """
         (function() {
+          $NORM_TEXT_JS_FN
           function isVisible(el) {
             if (!el || el.disabled) return false;
             var r = el.getBoundingClientRect();
@@ -213,8 +315,14 @@ object BbbAutomationScripts {
             if (dialog.querySelector('#message-input, [data-test="messageInput"], [data-test="audioModal"], [data-test="userListContent"]')) return true;
             return false;
           }
+          var targetLabel = normText('بستن جزئیات جلسه');
           var selector = 'button[aria-label="بستن جزئیات جلسه"]';
-          var buttons = document.querySelectorAll(selector);
+          var buttons = Array.from(document.querySelectorAll(selector));
+          if (buttons.length === 0) {
+            buttons = Array.from(document.querySelectorAll('button[aria-label]')).filter(function(el) {
+              return normText(el.getAttribute('aria-label') || '') === targetLabel;
+            });
+          }
           for (var i = 0; i < buttons.length; i++) {
             var btn = buttons[i];
             if (!isVisible(btn)) continue;
@@ -228,12 +336,20 @@ object BbbAutomationScripts {
     """.trimIndent()
 
     /**
-     * Verifies whether the «جزئیات جلسه» ReactModal is still open by checking strictly
-     * for a visible button[aria-label="بستن جزئیات جلسه"] inside the DOM.
+     * Verifies whether the «جزئیات جلسه» ReactModal is still open by checking for a visible
+     * button matching normalized «بستن جزئیات جلسه» inside the DOM.
      */
     val IS_SESSION_DETAILS_MODAL_OPEN_JS: String = """
         (function() {
-          var buttons = document.querySelectorAll('button[aria-label="بستن جزئیات جلسه"]');
+          $NORM_TEXT_JS_FN
+          var targetLabel = normText('بستن جزئیات جلسه');
+          var selector = 'button[aria-label="بستن جزئیات جلسه"]';
+          var buttons = Array.from(document.querySelectorAll(selector));
+          if (buttons.length === 0) {
+            buttons = Array.from(document.querySelectorAll('button[aria-label]')).filter(function(el) {
+              return normText(el.getAttribute('aria-label') || '') === targetLabel;
+            });
+          }
           for (var i = 0; i < buttons.length; i++) {
             var btn = buttons[i];
             var r = btn.getBoundingClientRect();
@@ -244,56 +360,98 @@ object BbbAutomationScripts {
     """.trimIndent()
 
     /**
-     * Attempts to click the "Listen only" / "تنها شنونده" / "فقط شنونده" option,
-     * or the bottom speaker "Join audio" / "پیوستن به صوت جلسه" button if disconnected.
-     * Explicitly refuses microphone, webcam, screen share, echo test, and leave-audio buttons.
+     * Safely joins audio in listen-only mode:
+     * - Returns 'already_connected' if «شما با موفقیت به صدا متصل شدید», «تغییر دستگاه صوتی», or leaveListenOnly/leave audio is present.
+     * - Returns 'connecting' without clicking anything if «درحال اتصال به صدا» is shown.
+     * - Clicks «تنها شنونده» ONLY when inside the «نحوهٔ پیوستن به صدا را انتخاب کنید» modal.
+     * - Explicitly refuses microphone, «بستن پیوستن به صدا», «فعالسازی صدا», «تغییر دستگاه صوتی», webcam,
+     *   screen share, echo test, and any leave/exit-audio controls.
      */
     val TRY_JOIN_LISTEN_ONLY_JS: String = """
         (function() {
-          function norm(s) { return (s || '').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase(); }
+          $NORM_TEXT_JS_FN
+          function norm(s) { return normText(s); }
           function isVisible(el) {
             if (!el || el.disabled) return false;
             var rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
           }
           function forbidden(t) {
-            return t.includes('microphone') || t.includes('میکروفون') ||
-                   t.includes('webcam') || t.includes('وبکم') || t.includes('وب کم') ||
-                   t.includes('camera') || t.includes('دوربین') ||
-                   t.includes('share screen') || t.includes('اشتراک صفحه') ||
-                   t.includes('echo test') || t.includes('تست اکو') || t.includes('تست صدا') ||
-                   t.includes('leave audio') || t.includes('leaveaudio') || t.includes('خروج از صوت') || t.includes('قطع صوت') ||
-                   t.includes('raise hand') || t.includes('بلند کردن دست') ||
-                   t.includes('reaction') || t.includes('واکنش');
+            return t.includes('microphone') || t.includes(norm('میکروفون')) ||
+                   t.includes('webcam') || t.includes(norm('وبکم')) || t.includes(norm('وب کم')) ||
+                   t.includes('camera') || t.includes(norm('دوربین')) ||
+                   t.includes('share screen') || t.includes(norm('اشتراک صفحه')) ||
+                   t.includes('echo test') || t.includes(norm('تست اکو')) || t.includes(norm('تست صدا')) ||
+                   t.includes('leave audio') || t.includes('leaveaudio') ||
+                   t.includes('leavelistenonly') || t.includes('leave listen only') ||
+                   t.includes(norm('خروج از صوت')) || t.includes(norm('قطع صوت')) || t.includes(norm('ترک صدا')) ||
+                   t.includes(norm('بستن پیوستن به صدا')) ||
+                   t.includes(norm('فعالسازی صدا')) ||
+                   t.includes(norm('تغییر دستگاه صوتی')) ||
+                   t.includes('raise hand') || t.includes(norm('بلند کردن دست')) ||
+                   t.includes('reaction') || t.includes(norm('واکنش'));
+          }
+          function isAudioModal(el) {
+            if (!el || !isVisible(el)) return false;
+            var dt = (el.getAttribute('data-test') || '').toLowerCase();
+            if (dt === 'audiomodal') return true;
+            var txt = norm((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || ''));
+            return txt.includes(norm('نحوهٔ پیوستن به صدا را انتخاب کنید'));
+          }
+          var bodyNorm = norm(document.body ? (document.body.innerText || '') : '');
+          // Connected toast check
+          if (bodyNorm.includes(norm('شما با موفقیت به صدا متصل شدید'))) {
+            return 'already_connected';
           }
           var buttons = Array.from(document.querySelectorAll('button, [role="button"], a'));
-          // If already connected (leave audio control visible), never click anything
+          // If already connected («تغییر دستگاه صوتی», leaveListenOnly, leave audio), never click anything
           for (var k = 0; k < buttons.length; k++) {
             var bk = buttons[k];
             if (!isVisible(bk)) continue;
             var lk = norm((bk.innerText || '') + ' ' + (bk.getAttribute('aria-label') || '') + ' ' + (bk.getAttribute('data-test') || ''));
-            if (lk.includes('leave audio') || lk.includes('leaveaudio') || lk.includes('خروج از صوت') || lk.includes('قطع صوت')) {
+            if (lk.includes('leave audio') || lk.includes('leaveaudio') ||
+                lk.includes('leavelistenonly') || lk.includes('leave listen only') ||
+                lk.includes(norm('خروج از صوت')) || lk.includes(norm('قطع صوت')) ||
+                lk.includes(norm('تغییر دستگاه صوتی'))) {
               return 'already_connected';
             }
           }
-          // Priority 1: Explicit listen-only option inside audio modal (no echo test)
-          for (var i = 0; i < buttons.length; i++) {
-            var b = buttons[i];
-            if (!isVisible(b)) continue;
-            var label = norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test') || ''));
-            if (!label || forbidden(label)) continue;
-            if (label.includes('listen only') || label.includes('listenonly') || label.includes('تنها شنونده') || label.includes('فقط شنونده') || label.includes('شنونده')) {
-              b.click();
-              return 'clicked_listen_only';
+          // Transient connecting state: never click anything while connecting
+          if (bodyNorm.includes(norm('درحال اتصال به صدا')) || bodyNorm.includes(norm('در حال اتصال به صدا'))) {
+            return 'connecting';
+          }
+          for (var c = 0; c < buttons.length; c++) {
+            var bc = buttons[c];
+            if (!isVisible(bc)) continue;
+            var lc = norm((bc.innerText || '') + ' ' + (bc.getAttribute('aria-label') || '') + ' ' + (bc.getAttribute('data-test') || ''));
+            if (lc.includes(norm('درحال اتصال به صدا')) || lc.includes(norm('در حال اتصال به صدا'))) {
+              return 'connecting';
             }
           }
-          // Priority 2: Bottom speaker "پیوستن به صوت جلسه" / "Join audio" button if audio is not yet connected
+          // Priority 1: Click «تنها شنونده» ONLY when inside the «نحوهٔ پیوستن به صدا را انتخاب کنید» modal
+          var modals = Array.from(document.querySelectorAll('[data-test="audioModal"], [role="dialog"]'));
+          for (var m = 0; m < modals.length; m++) {
+            var modal = modals[m];
+            if (!isAudioModal(modal)) continue;
+            var modalBtns = Array.from(modal.querySelectorAll('button, [role="button"], a'));
+            for (var i = 0; i < modalBtns.length; i++) {
+              var b = modalBtns[i];
+              if (!isVisible(b)) continue;
+              var label = norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test') || ''));
+              if (!label || forbidden(label)) continue;
+              if (label.includes('listen only') || label.includes('listenonly') || label.includes(norm('تنها شنونده')) || label.includes(norm('فقط شنونده'))) {
+                b.click();
+                return 'clicked_listen_only';
+              }
+            }
+          }
+          // Priority 2: Bottom speaker «پیوستن به صوت جلسه» / «Join audio» button (excludes «فعالسازی صدا»)
           for (var j = 0; j < buttons.length; j++) {
             var bj = buttons[j];
             if (!isVisible(bj)) continue;
             var lj = norm((bj.innerText || '') + ' ' + (bj.getAttribute('aria-label') || '') + ' ' + (bj.getAttribute('data-test') || ''));
             if (!lj || forbidden(lj)) continue;
-            if (lj.includes('join audio') || lj.includes('joinaudio') || lj.includes('پیوستن به صوت جلسه') || lj.includes('پیوستن به صوت') || lj.includes('اتصال صوتی')) {
+            if (lj.includes('join audio') || lj.includes('joinaudio') || lj.includes(norm('پیوستن به صوت جلسه')) || lj.includes(norm('پیوستن به صوت')) || lj.includes(norm('اتصال صوتی'))) {
               bj.click();
               return 'clicked_join_audio';
             }
@@ -307,17 +465,7 @@ object BbbAutomationScripts {
      * from BigBlueButton's user list DOM without clicking or modifying any control.
      */
     private val REFRESH_USER_CACHE_JS_FN: String = """
-          function normText(s) {
-            return (s || '')
-              .replace(/[يىے]/g, 'ی')
-              .replace(/ك/g, 'ک')
-              .replace(/ة/g, 'ه')
-              .replace(/[\u00ad\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
-              .replace(/[\u00a0\u200b\u200c]/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim()
-              .toLowerCase();
-          }
+          $NORM_TEXT_JS_FN
           function stripRoleSuffix(name) {
             return (name || '')
               .replace(/\s*\((?:you|شما|moderator|presenter|مدیر|ناظر|ارائه‌دهنده|ارائه دهنده|استاد)\)\s*$/ig, '')
@@ -363,26 +511,27 @@ object BbbAutomationScripts {
     """.trimIndent()
 
     /**
-     * Opens the mobile BBB Public Chat side panel step by step:
-     * 1. Returns 'already_open' if the public chat input is already visible.
-     * 2. Clicks Public Chat button if visible ('clicked_public_chat').
-     * 3. Otherwise clicks mobile Users / sidebar toggle button ('clicked_users_drawer').
-     * Dispatches resize, scrolls public chat to bottom, and refreshes moderator/current-user caches.
-     * Explicitly refuses microphone, webcam, screen share, echo test, and leave-audio buttons.
+     * Opens the mobile BBB Public Chat side panel step by step using exact LMS elements:
+     * 1. Returns 'already_open' if the public chat input («ورودی پیام برای گپ گپ عمومی» / placeholder «پیام گپ عمومی»)
+     *    or public send button («ارسال پیام») is visible.
+     * 2. Returns 'modal_blocking' if an audio modal («نحوهٔ پیوستن به صدا را انتخاب کنید») or session details modal
+     *    («بستن جزئیات جلسه») blocks the panel.
+     * 3. Clicks public-only «گپ عمومی» / «چت عمومی» (explicitly filtering OUT «گپ خصوصی» / private chat and
+     *    FORBIDDING «پنهان‌سازی گپ عمومی» as an opener) -> 'clicked_public_chat'.
+     * 4. Checks drawer_already_open so «تغییر وضعیت نمایش کاربران و پیام‌ها» is never toggled closed.
+     * 5. Otherwise clicks «تغییر وضعیت نمایش کاربران و پیام‌ها» / Users toggle -> 'clicked_users_drawer'.
      */
     val OPEN_CHAT_PANEL_JS: String = """
         (function() {
           $REFRESH_USER_CACHE_JS_FN
+          $PRIVATE_CHAT_JS_FN
           function norm(s) { return normText(s); }
           function isVisible(el) {
             if (!el || el.disabled) return false;
             var rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
           }
-          function isPrivateChat(el) {
-            if (!el || !el.closest) return false;
-            return !!el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]');
-          }
+          function isPrivateChat(el) { return isPrivateChatEl(el); }
           function scrollPublicChatToBottom() {
             var containers = document.querySelectorAll('[data-test="chatMessages"], [data-test="publicChat"]');
             for (var c = 0; c < containers.length; c++) {
@@ -402,32 +551,91 @@ object BbbAutomationScripts {
             }, 150);
           }
           function forbidden(t) {
-            return t.includes('microphone') || t.includes('میکروفون') ||
-                   t.includes('webcam') || t.includes('وبکم') || t.includes('وب کم') ||
-                   t.includes('camera') || t.includes('دوربین') ||
-                   t.includes('share screen') || t.includes('اشتراک صفحه') ||
-                   t.includes('echo test') || t.includes('تست اکو') ||
-                   t.includes('leave audio') || t.includes('خروج از صوت') ||
-                   t.includes('logout') || t.includes('خروج');
+            return t.includes('microphone') || t.includes(norm('میکروفون')) ||
+                   t.includes('webcam') || t.includes(norm('وبکم')) || t.includes(norm('وب کم')) ||
+                   t.includes('camera') || t.includes(norm('دوربین')) ||
+                   t.includes('share screen') || t.includes(norm('اشتراک صفحه')) ||
+                   t.includes('echo test') || t.includes(norm('تست اکو')) ||
+                   t.includes('leave audio') || t.includes(norm('خروج از صوت')) ||
+                   t.includes(norm('پنهان‌سازی گپ عمومی')) ||
+                   t.includes(norm('پنهان‌سازی')) ||
+                   t.includes('logout') || t.includes(norm('خروج'));
+          }
+          function hasBlockingModal() {
+            var dialogs = Array.from(document.querySelectorAll('[data-test="audioModal"], [role="dialog"]'));
+            for (var m = 0; m < dialogs.length; m++) {
+              var d = dialogs[m];
+              if (!isVisible(d)) continue;
+              var dt = (d.getAttribute('data-test') || '').toLowerCase();
+              var txt = norm((d.innerText || '') + ' ' + (d.getAttribute('aria-label') || ''));
+              if (dt === 'audiomodal' || txt.includes(norm('نحوهٔ پیوستن به صدا را انتخاب کنید'))) return true;
+            }
+            var closeBtns = document.querySelectorAll('button[aria-label]');
+            for (var k = 0; k < closeBtns.length; k++) {
+              var cb = closeBtns[k];
+              if (!isVisible(cb)) continue;
+              if (norm(cb.getAttribute('aria-label') || '') === norm('بستن جزئیات جلسه')) return true;
+            }
+            return false;
+          }
+          function isPublicChatOpenNow() {
+            var inputs = document.querySelectorAll('#message-input, textarea, input[type="text"]');
+            for (var ii = 0; ii < inputs.length; ii++) {
+              var inp = inputs[ii];
+              if (!isVisible(inp) || isPrivateChat(inp)) continue;
+              var id = (inp.id || '').toLowerCase();
+              var dt = (inp.getAttribute('data-test') || '').toLowerCase();
+              var aria = norm(inp.getAttribute('aria-label') || '');
+              var ph = norm(inp.getAttribute('placeholder') || '');
+              if (id === 'message-input' || dt === 'messageinput' ||
+                  aria.includes(norm('ورودی پیام برای گپ گپ عمومی')) ||
+                  ph.includes(norm('پیام گپ عمومی')) ||
+                  ph.includes('chat') ||
+                  ph.includes(norm('پیام'))) {
+                return true;
+              }
+            }
+            return false;
+          }
+          function isDrawerOpen() {
+            var userList = document.querySelector('[data-test="userList"], [data-test="userListContent"]');
+            if (isVisible(userList)) return true;
+            var toggleBtn = document.querySelector('[data-test="userListToggleButton"], [data-test="toggleUserListButton"]');
+            if (toggleBtn && toggleBtn.getAttribute('aria-expanded') === 'true') return true;
+            var allBtns = document.querySelectorAll('button[aria-label]');
+            for (var tb = 0; tb < allBtns.length; tb++) {
+              var lblT = norm(allBtns[tb].getAttribute('aria-label') || '');
+              if (lblT.includes(norm('تغییر وضعیت نمایش کاربران و پیام‌ها')) && allBtns[tb].getAttribute('aria-expanded') === 'true') {
+                return true;
+              }
+            }
+            return false;
           }
           refreshUserCache();
-          var input = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
-          if (isVisible(input)) {
+          if (isPublicChatOpenNow()) {
             afterOpenNotify();
             return 'already_open';
           }
+          if (hasBlockingModal()) {
+            return 'modal_blocking';
+          }
 
-          // Step 1: Prefer explicit Public Chat button (works on desktop and once mobile drawer is open)
+          // Step 1: Prefer explicit non-private Public Chat button (works on desktop and once mobile drawer is open)
           var chatBtnSelectors = [
             '[data-test="chatButton"]',
             '[data-test="publicChat"]',
             'button[aria-label*="Public Chat" i]',
+            'button[aria-label*="گپ عمومی"]',
             'button[aria-label*="چت عمومی"]',
             'button[aria-label*="گفتگوی عمومی"]'
           ];
           for (var s = 0; s < chatBtnSelectors.length; s++) {
-            var el = document.querySelector(chatBtnSelectors[s]);
-            if (isVisible(el)) {
+            var list = document.querySelectorAll(chatBtnSelectors[s]);
+            for (var e = 0; e < list.length; e++) {
+              var el = list[e];
+              if (!isVisible(el) || isPrivateChat(el)) continue;
+              var elLbl = norm((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-test') || ''));
+              if (forbidden(elLbl) || elLbl.includes(norm('بستن')) || elLbl.includes('close')) continue;
               el.click();
               afterOpenNotify();
               return 'clicked_public_chat';
@@ -436,17 +644,22 @@ object BbbAutomationScripts {
           var buttons = Array.from(document.querySelectorAll('button, [role="button"], div[tabindex="0"], a'));
           for (var i = 0; i < buttons.length; i++) {
             var b = buttons[i];
-            if (!isVisible(b)) continue;
+            if (!isVisible(b) || isPrivateChat(b)) continue;
             var lbl = norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test') || ''));
-            if (!lbl || forbidden(lbl) || lbl.includes('بستن') || lbl.includes('close')) continue;
-            if (lbl.includes('public chat') || lbl.includes('چت عمومی') || lbl.includes('گفتگوی عمومی') || lbl === 'چت' || lbl === 'گفتگو') {
+            if (!lbl || forbidden(lbl) || lbl.includes(norm('بستن')) || lbl.includes('close')) continue;
+            if (lbl.includes('public chat') || lbl.includes(norm('گپ عمومی')) || lbl.includes(norm('چت عمومی')) || lbl.includes(norm('گفتگوی عمومی')) || lbl === norm('چت') || lbl === norm('گفتگو')) {
               b.click();
               afterOpenNotify();
               return 'clicked_public_chat';
             }
           }
 
-          // Step 2: On mobile BBB widths, open the Users / Sidebar drawer so Public Chat button appears
+          // Step 2: Never toggle the sidebar closed if it is already open
+          if (isDrawerOpen()) {
+            return 'drawer_already_open';
+          }
+
+          // Step 3: On mobile BBB widths, open the Users / Sidebar drawer so «گپ عمومی» under «پیامها» appears
           var drawerSelectors = [
             '[data-test="userListToggleButton"]',
             '[data-test="toggleUserListButton"]',
@@ -463,31 +676,63 @@ object BbbAutomationScripts {
               return 'clicked_users_drawer';
             }
           }
+          for (var t = 0; t < buttons.length; t++) {
+            var bt = buttons[t];
+            if (!isVisible(bt)) continue;
+            var tLbl = norm((bt.innerText || '') + ' ' + (bt.getAttribute('aria-label') || '') + ' ' + (bt.getAttribute('data-test') || ''));
+            if (tLbl.includes(norm('تغییر وضعیت نمایش کاربران و پیام‌ها'))) {
+              bt.click();
+              afterOpenNotify();
+              return 'clicked_users_drawer';
+            }
+          }
           return 'not_found';
         })();
     """.trimIndent()
 
     /**
-     * Checks whether the BBB meeting UI appears loaded and ready for public chat.
+     * Verifies whether the public chat panel is genuinely open via input
+     * («ورودی پیام برای گپ گپ عمومی» / placeholder «پیام گپ عمومی» / #message-input)
+     * and excludes private chat entries.
      */
     val CHECK_CHAT_READY_JS: String = """
         (function() {
-          var input = document.querySelector('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
-          if (!input) return 'waiting';
-          var r = input.getBoundingClientRect();
-          return (r.width > 0 && r.height > 0) ? 'ready' : 'waiting';
+          $NORM_TEXT_JS_FN
+          $PRIVATE_CHAT_JS_FN
+          function isVis(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }
+          var inputs = document.querySelectorAll('#message-input, textarea, input[type="text"]');
+          for (var i = 0; i < inputs.length; i++) {
+            var inp = inputs[i];
+            if (!isVis(inp) || isPrivateChatEl(inp)) continue;
+            var id = (inp.id || '').toLowerCase();
+            var dt = (inp.getAttribute('data-test') || '').toLowerCase();
+            var aria = normText(inp.getAttribute('aria-label') || '');
+            var ph = normText(inp.getAttribute('placeholder') || '');
+            if (id === 'message-input' || dt === 'messageinput' ||
+                aria.includes(normText('ورودی پیام برای گپ گپ عمومی')) ||
+                ph.includes(normText('پیام گپ عمومی')) ||
+                ph.includes('chat') ||
+                ph.includes(normText('پیام'))) {
+              return 'ready';
+            }
+          }
+          var sendBtns = document.querySelectorAll('button[data-test="sendMessageButton"], button[aria-label], button[type="submit"]');
+          for (var s = 0; s < sendBtns.length; s++) {
+            var sb = sendBtns[s];
+            if (!isVis(sb) || isPrivateChatEl(sb)) continue;
+            var sLbl = normText((sb.getAttribute('aria-label') || '') + ' ' + (sb.innerText || ''));
+            if (sLbl.includes(normText('ارسال پیام'))) return 'ready';
+          }
+          return 'waiting';
         })();
     """.trimIndent()
 
     /**
      * Builds a safe MutationObserver script watching ONLY the public chat container.
-     * - Escapes [currentUserName] via JSONObject.quote to prevent script injection.
-     * - Single-level msgListItem / chatMessage selection with separate text, sender, and timestamp extraction.
-     * - Ignores private chat containers and system/welcome rows (no fake default participant name).
-     * - Tracks processed nodes in a WeakSet and computes stable fingerprints without DOM indices.
-     * - Marks initial-scan and post-remount messages as isPreJoin.
-     * - Debounces observer callbacks at 200ms and scopes message observation strictly to the chat container.
-     * - Emits to window.AndroidBbbBridge.onChatMessageV2 with fallback to onChatMessage.
      */
     fun buildInstallChatObserverJs(currentUserName: String): String {
         val quotedUser = JSONObject.quote(currentUserName.trim())
@@ -530,7 +775,7 @@ object BbbAutomationScripts {
                   return true;
                 }
                 var aria = normText((el.getAttribute && el.getAttribute('aria-label')) || '');
-                if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) {
+                if (aria && (aria.includes('private chat') || aria.includes('گپ خصوصی') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) {
                   return true;
                 }
                 return false;
@@ -632,7 +877,6 @@ object BbbAutomationScripts {
                   var node = rows[r];
                   if (processedNodes.has(node)) continue;
                   if (isPrivateChatContainer(node)) continue;
-                  // Single-level selection: skip wrapper rows that contain another matching message element
                   if (node.querySelector('[data-test="msgListItem"], [data-test="chatMessage"]')) continue;
                   if (isSystemMessageRow(node)) {
                     processedNodes.add(node);
@@ -727,7 +971,6 @@ object BbbAutomationScripts {
                   scanTimer = null;
                 }
                 currentContainer = nextContainer;
-                // Reset grouping state on container mount/remount
                 lastSender = '';
                 lastSenderId = null;
                 lastSenderIsSelf = false;
@@ -771,23 +1014,18 @@ object BbbAutomationScripts {
 
     /**
      * Fits the presentation slide cleanly inside the viewport by scrolling to top,
-     * dispatching a resize event, and clicking the inactive fitToWidth control if present.
+     * dispatching a resize event, and clicking the inactive fitToWidth /
+     * «ارائه اندازهٔ متناسب با عرض صفحه» control if present.
      */
     val FIT_SLIDE_TO_SCREEN_JS: String = """
         (function() {
+          $NORM_TEXT_JS_FN
           window.scrollTo(0, 0);
           try { window.dispatchEvent(new Event('resize')); } catch (e) {}
-          var selectors = [
-            'button[data-test="fitToWidth"]',
-            '[data-test="fitToWidth"]',
-            'button[aria-label*="Fit to width" i]',
-            'button[aria-label*="متناسب با عرض"]'
-          ];
-          for (var i = 0; i < selectors.length; i++) {
-            var btn = document.querySelector(selectors[i]);
-            if (!btn || btn.disabled) continue;
+          function tryClick(btn) {
+            if (!btn || btn.disabled) return null;
             var r = btn.getBoundingClientRect();
-            if (r.width === 0 || r.height === 0) continue;
+            if (r.width === 0 || r.height === 0) return null;
             var pressed = (btn.getAttribute('aria-pressed') || '').toLowerCase() === 'true';
             var cls = (btn.className && typeof btn.className === 'string') ? btn.className.toLowerCase() : '';
             var isActive = pressed || cls.includes('active') || cls.includes('selected');
@@ -796,38 +1034,71 @@ object BbbAutomationScripts {
             try { window.dispatchEvent(new Event('resize')); } catch (e) {}
             return 'clicked_fit_to_width';
           }
+          var selectors = [
+            'button[data-test="fitToWidth"]',
+            '[data-test="fitToWidth"]',
+            'button[aria-label*="Fit to width" i]',
+            'button[aria-label*="متناسب با عرض"]'
+          ];
+          for (var i = 0; i < selectors.length; i++) {
+            var res = tryClick(document.querySelector(selectors[i]));
+            if (res) return res;
+          }
+          var allBtns = document.querySelectorAll('button, [role="button"]');
+          for (var j = 0; j < allBtns.length; j++) {
+            var b = allBtns[j];
+            var lbl = normText((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || ''));
+            if (lbl.includes(normText('ارائه اندازهٔ متناسب با عرض صفحه')) || lbl.includes(normText('متناسب با عرض'))) {
+              var res2 = tryClick(b);
+              if (res2) return res2;
+            }
+          }
           return 'not_found';
         })();
     """.trimIndent()
 
     /**
      * Safely fills and sends a public chat message using JSONObject.quote to prevent script injection.
-     * Note: caller MUST ensure the mobile chat panel is open first via [OPEN_CHAT_PANEL_JS].
+     * Matches exact real LMS input («ورودی پیام برای گپ گپ عمومی» / «پیام گپ عمومی») and
+     * send button («ارسال پیام»), strictly excluding private chats.
      */
     fun buildSendChatMessageJs(messageText: String): String {
         val quoted = JSONObject.quote(messageText)
         return """
             (function() {
-              function isPrivateEl(el) {
-                if (!el) return false;
-                if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) return true;
-                var cur = el;
-                while (cur) {
-                  var aria = ((cur.getAttribute && cur.getAttribute('aria-label')) || '').toLowerCase();
-                  if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) return true;
-                  cur = cur.parentElement;
+              $NORM_TEXT_JS_FN
+              $PRIVATE_CHAT_JS_FN
+              function isPrivateEl(el) { return isPrivateChatEl(el); }
+              function firstPublic(sel) {
+                var nodes = document.querySelectorAll(sel);
+                for (var n = 0; n < nodes.length; n++) {
+                  if (!isPrivateEl(nodes[n])) return nodes[n];
                 }
-                return false;
+                return null;
               }
-              function firstPublic(selector) {
-                var list = document.querySelectorAll(selector);
-                for (var i = 0; i < list.length; i++) {
-                  if (!isPrivateEl(list[i])) return list[i];
+              function findPublicInput() {
+                var direct = firstPublic('#message-input, [data-test="messageInput"], textarea[aria-label*="گپ عمومی"], input[aria-label*="گپ عمومی"]');
+                if (direct) return direct;
+                var inputs = document.querySelectorAll('#message-input, textarea, input[type="text"]');
+                for (var i = 0; i < inputs.length; i++) {
+                  var el = inputs[i];
+                  if (isPrivateEl(el)) continue;
+                  var id = (el.id || '').toLowerCase();
+                  var dt = (el.getAttribute('data-test') || '').toLowerCase();
+                  var aria = normText(el.getAttribute('aria-label') || '');
+                  var ph = normText(el.getAttribute('placeholder') || '');
+                  if (id === 'message-input' || dt === 'messageinput' ||
+                      aria.includes(normText('ورودی پیام برای گپ گپ عمومی')) ||
+                      ph.includes(normText('پیام گپ عمومی')) ||
+                      ph.includes('chat') ||
+                      ph.includes(normText('پیام'))) {
+                    return el;
+                  }
                 }
                 return null;
               }
               var text = $quoted;
-              var input = firstPublic('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
+              var input = findPublicInput();
               if (!input) return 'no_input';
               var r = input.getBoundingClientRect();
               if (r.width === 0 || r.height === 0) return 'panel_closed';
@@ -842,10 +1113,19 @@ object BbbAutomationScripts {
               input.dispatchEvent(new Event('input', { bubbles: true }));
               input.dispatchEvent(new Event('change', { bubbles: true }));
               var formScope = input.form || input.closest('form') || document;
-              var sendCandidates = formScope.querySelectorAll('button[data-test="sendMessageButton"], button[aria-label*="Send" i], button[aria-label*="ارسال"], button[type="submit"]');
+              var sendCandidates = formScope.querySelectorAll('button[data-test="sendMessageButton"], button[aria-label], button[type="submit"]');
               var sendBtn = null;
               for (var j = 0; j < sendCandidates.length; j++) {
-                if (!isPrivateEl(sendCandidates[j])) { sendBtn = sendCandidates[j]; break; }
+                if (!isPrivateEl(sendCandidates[j])) {
+                  var sc = sendCandidates[j];
+                  var sLbl = normText((sc.getAttribute('aria-label') || '') + ' ' + (sc.innerText || '') + ' ' + (sc.getAttribute('data-test') || ''));
+                  if (sLbl.includes('sendmessagebutton') || sLbl.includes('send') ||
+                      sLbl.includes(normText('ارسال پیام')) || sLbl.includes(normText('ارسال')) ||
+                      (sc.getAttribute('type') || '').toLowerCase() === 'submit') {
+                    sendBtn = sc;
+                    break;
+                  }
+                }
               }
               if (sendBtn && !sendBtn.disabled) {
                 sendBtn.click();
@@ -858,36 +1138,42 @@ object BbbAutomationScripts {
     }
 
     /**
-     * Verifies whether the previously submitted message actually left the input box
+     * Verifies whether the previously submitted message actually left the public input box
      * or appeared in the visible public chat message list.
      */
     fun buildVerifyChatMessageSentJs(messageText: String): String {
         val quoted = JSONObject.quote(messageText.trim())
         return """
             (function() {
-              function isPrivateEl(el) {
-                if (!el) return false;
-                if (el.closest && el.closest('[data-test*="privateChat" i], [data-test*="private-chat" i], [data-chat-type="private" i], [id*="privateChat" i]')) return true;
-                var cur = el;
-                while (cur) {
-                  var aria = ((cur.getAttribute && cur.getAttribute('aria-label')) || '').toLowerCase();
-                  if (aria && (aria.includes('private chat') || aria.includes('چت خصوصی') || aria.includes('گفتگوی خصوصی'))) return true;
-                  cur = cur.parentElement;
-                }
-                return false;
-              }
-              var target = $quoted;
-              var inputs = document.querySelectorAll('#message-input, textarea[data-test="messageInput"], textarea[placeholder*="chat" i], textarea[placeholder*="پیام"]');
+              $NORM_TEXT_JS_FN
+              $PRIVATE_CHAT_JS_FN
+              function isPrivateEl(el) { return isPrivateChatEl(el); }
+              var target = normText($quoted);
+              var inputs = document.querySelectorAll('#message-input, textarea, input[type="text"]');
               var input = null;
               for (var k = 0; k < inputs.length; k++) {
-                if (!isPrivateEl(inputs[k])) { input = inputs[k]; break; }
+                if (!isPrivateEl(inputs[k])) {
+                  var el = inputs[k];
+                  var id = (el.id || '').toLowerCase();
+                  var dt = (el.getAttribute('data-test') || '').toLowerCase();
+                  var aria = normText(el.getAttribute('aria-label') || '');
+                  var ph = normText(el.getAttribute('placeholder') || '');
+                  if (id === 'message-input' || dt === 'messageinput' ||
+                      aria.includes(normText('ورودی پیام برای گپ گپ عمومی')) ||
+                      ph.includes(normText('پیام گپ عمومی')) ||
+                      ph.includes('chat') ||
+                      ph.includes(normText('پیام'))) {
+                    input = el;
+                    break;
+                  }
+                }
               }
               var inputVal = input ? (input.value || '').trim() : '';
               var msgs = Array.from(document.querySelectorAll('[data-test="chatUserMessageText"], [data-test="msgItem"], .chat-message, [class*="messageText"]'));
               for (var i = msgs.length - 1; i >= 0; i--) {
                 if (isPrivateEl(msgs[i])) continue;
-                var txt = (msgs[i].innerText || msgs[i].textContent || '').trim();
-                if (txt && txt.includes(target)) return 'verified_in_list';
+                var txt = normText(msgs[i].innerText || msgs[i].textContent || '');
+                if (txt && target && txt.includes(target)) return 'verified_in_list';
               }
               if (input && inputVal === '') return 'verified_cleared';
               return 'unverified';

@@ -227,7 +227,7 @@ fun SettingsScreen(
                 OperationMode.entries.forEach { mode ->
                     val selected = settings.operationMode == mode
                     Surface(
-                        onClick = { onOperationModeChange(mode) },
+                        onClick = { if (!selected) onOperationModeChange(mode) },
                         shape = RoundedCornerShape(14.dp),
                         color = if (selected) {
                             MaterialTheme.colorScheme.primaryContainer
@@ -252,7 +252,7 @@ fun SettingsScreen(
                         ) {
                             RadioButton(
                                 selected = selected,
-                                onClick = { onOperationModeChange(mode) }
+                                onClick = { if (!selected) onOperationModeChange(mode) }
                             )
                             Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
                                 Text(

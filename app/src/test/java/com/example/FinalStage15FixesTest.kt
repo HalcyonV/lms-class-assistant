@@ -102,7 +102,8 @@ class FinalStage15FixesTest {
             "lastGreetingAttemptMillis must not subtract from serverNow",
             src.contains("serverNow - lastGreetingAttemptMillis")
         )
-        assertTrue(src.contains("monotonicNow - loadStartedMillis >= 55_000L"))
+        assertTrue(src.contains("effectiveLoadElapsed >= SessionStage4Rules.BBB_LOADING_TIMEOUT_MILLIS"))
+        assertTrue(src.contains("nowMillis = monotonicNow"))
         assertTrue(src.contains("monotonicNow - waitingSinceMillis"))
         assertTrue(src.contains("monotonicNow - lastWaitingReloadMillis"))
         assertTrue(src.contains("monotonicNow - lastWaitingSessionRenewMillis"))

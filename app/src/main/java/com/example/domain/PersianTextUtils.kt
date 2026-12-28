@@ -110,7 +110,7 @@ object PersianTextUtils {
                 cp == 0x0629 -> sb.append('\u0647') // ه
                 cp == 0x0622 || cp == 0x0623 || cp == 0x0625 -> sb.append('\u0627') // ا
                 cp == 0x200C || cp == 0x200B || cp == 0x00A0 || cp == 0x202F -> sb.append(' ') // ZWNJ / ZWSP / NBSP
-                cp in 0x064B..0x065F || cp == 0x0670 || cp == 0x0640 -> Unit // harakat & tatweel
+                cp in 0x0610..0x061A || cp in 0x064B..0x065F || cp == 0x0670 || cp in 0x06D6..0x06ED || cp == 0x0640 -> Unit // diacritics, U+0654 hamza-above, harakat & tatweel
                 else -> sb.appendCodePoint(Character.toLowerCase(cp))
             }
             i += charCount
@@ -119,6 +119,15 @@ object PersianTextUtils {
             .replace(Regex("[\\p{Punct}،؛؟!«»]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    /**
+     * Normalizes both [haystack] and [needle] identically before substring matching.
+     */
+    fun matchesNormalized(haystack: String, needle: String): Boolean {
+        val normNeedle = normalizePersianForMatch(needle)
+        if (normNeedle.isEmpty()) return false
+        return normalizePersianForMatch(haystack).contains(normNeedle)
     }
 
     /**

@@ -245,7 +245,7 @@ fun GreetingSettingsCard(
                                 "greeting_late_mode_confirm"
                             }
                             Surface(
-                                onClick = { onLateModeChange(option) },
+                                onClick = { if (!isSelected) onLateModeChange(option) },
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (isSelected) {
                                     MaterialTheme.colorScheme.primaryContainer
@@ -353,9 +353,11 @@ fun GreetingSettingsCard(
                         FilterChip(
                             selected = isSelected,
                             onClick = {
-                                draftText = preset
-                                textError = null
-                                onMessageSave(preset)
+                                if (!isSelected || settings.messageText.trim() != preset) {
+                                    draftText = preset
+                                    textError = null
+                                    onMessageSave(preset)
+                                }
                             },
                             label = {
                                 Text(
@@ -594,18 +596,20 @@ fun FarewellSettingsCard(
                         FilterChip(
                             selected = isSelected,
                             onClick = {
-                                draftText = preset
-                                textError = null
-                                // Persist preset immediately using current valid thresholds (never altering greeting)
-                                val safeCount = parsedCount ?: settings.requiredDistinctSenders
-                                val safeWindow = parsedWindow ?: settings.windowSeconds
-                                onSettingsSave(
-                                    settings.copy(
-                                        messageText = preset,
-                                        requiredDistinctSenders = safeCount,
-                                        windowSeconds = safeWindow
+                                if (!isSelected || settings.messageText.trim() != preset) {
+                                    draftText = preset
+                                    textError = null
+                                    // Persist preset immediately using current valid thresholds (never altering greeting)
+                                    val safeCount = parsedCount ?: settings.requiredDistinctSenders
+                                    val safeWindow = parsedWindow ?: settings.windowSeconds
+                                    onSettingsSave(
+                                        settings.copy(
+                                            messageText = preset,
+                                            requiredDistinctSenders = safeCount,
+                                            windowSeconds = safeWindow
+                                        )
                                     )
-                                )
+                                }
                             },
                             label = {
                                 Text(
@@ -734,7 +738,7 @@ private fun ChatModeSelectorRow(
         ChatMessageMode.entries.forEach { mode ->
             val isSelected = selectedMode == mode
             Surface(
-                onClick = { onSelectMode(mode) },
+                onClick = { if (!isSelected) onSelectMode(mode) },
                 shape = RoundedCornerShape(12.dp),
                 color = if (isSelected) {
                     MaterialTheme.colorScheme.primaryContainer
