@@ -5,7 +5,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -17,7 +16,6 @@ import com.example.data.LocalRepository
 import com.example.domain.AppSettings
 import com.example.domain.ClassSession
 import com.example.domain.LmsCalendarParser
-import com.example.domain.LmsScheduleMerger
 import com.example.domain.NodeRoomSessionState
 import com.example.domain.OngoingSessionPolicy
 import com.example.domain.SchedulerSnapshot

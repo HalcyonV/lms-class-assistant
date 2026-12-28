@@ -49,8 +49,8 @@ class NimkatBrandingAndIconStageTest {
 
         val pmInfo = context.packageManager.getPackageInfo(context.packageName, 0)
         assertEquals("com.aistudio.uilmsassistant.kvrqmx", context.packageName)
-        assertEquals(15L, pmInfo.longVersionCode)
-        assertEquals("7.8", pmInfo.versionName)
+        assertEquals(16L, pmInfo.longVersionCode)
+        assertEquals("1.2", pmInfo.versionName)
     }
 
     @Test

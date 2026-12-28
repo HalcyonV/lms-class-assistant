@@ -42,16 +42,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import com.example.ui.NimkatAlertDialog
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -187,7 +186,7 @@ class SessionActivity : ComponentActivity() {
     private var sessionClosedCleanly = false
     private val completedReasonState = mutableStateOf<String?>(null)
     private val waitingStoppedState = mutableStateOf(false)
-    private val retryGenerationState = mutableStateOf(0)
+    private val retryGenerationState = mutableIntStateOf(0)
     private var confirmBeforeQuickComment = true
     private val quickCommentConfirmController = QuickCommentConfirmController()
     private val pendingQuickConfirmState = mutableStateOf<PendingQuickComment?>(null)

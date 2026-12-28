@@ -13,7 +13,6 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.LayoutDirection
@@ -34,7 +33,6 @@ import com.example.domain.OngoingSessionPolicy
 import com.example.domain.PersianTextUtils
 import com.example.domain.SchedulerSnapshot
 import com.example.domain.ServerClock
-import com.example.domain.SessionStatus
 import com.example.domain.UserAttendanceStatus
 import com.example.ui.ClassSessionCard
 import com.example.ui.LIVE_PULSE_PERIOD_MS

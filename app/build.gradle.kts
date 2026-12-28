@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.uilmsassistant.kvrqmx"
     minSdk = 24
     targetSdk = 37
-    versionCode = 15
-    versionName = "7.8"
+    versionCode = 16
+    versionName = "1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
