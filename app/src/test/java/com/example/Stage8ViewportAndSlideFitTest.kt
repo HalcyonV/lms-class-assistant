@@ -71,9 +71,10 @@ class Stage8ViewportAndSlideFitTest {
     }
 
     @Test
-    fun `SessionHeader shows native chat and fit-slide buttons when in room and triggers callbacks`() {
+    fun `SessionHeader shows chat toggle button hides fit-slide by default and supports collapse`() {
         var openChatClicks = 0
         var fitSlideClicks = 0
+        var toggleCollapseClicks = 0
 
         composeTestRule.setContent {
             UiLmsAssistantTheme(darkTheme = false) {
@@ -87,7 +88,9 @@ class Stage8ViewportAndSlideFitTest {
                         onStop = {},
                         showRoomActions = true,
                         onOpenChat = { openChatClicks++ },
-                        onFitSlide = { fitSlideClicks++ }
+                        onFitSlide = { fitSlideClicks++ },
+                        isCollapsed = false,
+                        onToggleCollapse = { toggleCollapseClicks++ }
                     )
                 }
             }
@@ -95,11 +98,50 @@ class Stage8ViewportAndSlideFitTest {
 
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("open_bbb_chat_button").assertIsDisplayed().performClick()
-        composeTestRule.onNodeWithTag("fit_bbb_slide_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("fit_bbb_slide_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("session_step_status_row").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("session_header_toggle_button").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
 
         assertEquals(1, openChatClicks)
-        assertEquals(1, fitSlideClicks)
+        assertEquals(0, fitSlideClicks)
+        assertEquals(1, toggleCollapseClicks)
+    }
+
+    @Test
+    fun `SessionHeader collapsed mode hides status row while keeping stop and chat toggle and updates chat description`() {
+        var openChatClicks = 0
+        var toggleCollapseClicks = 0
+
+        composeTestRule.setContent {
+            UiLmsAssistantTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    SessionHeader(
+                        classTitle = "ریاضی عمومی",
+                        isManualMode = false,
+                        progress = SessionUiProgress(entryStatus = SessionStepStatus.DONE),
+                        showAudioRetry = false,
+                        onRetryAudio = {},
+                        onStop = {},
+                        showRoomActions = true,
+                        onOpenChat = { openChatClicks++ },
+                        isCollapsed = true,
+                        onToggleCollapse = { toggleCollapseClicks++ },
+                        isChatOpen = true
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("session_step_status_row").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("session_stop_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("open_bbb_chat_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("session_header_toggle_button").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(1, openChatClicks)
+        assertEquals(1, toggleCollapseClicks)
     }
 
     @Test
@@ -126,7 +168,7 @@ class Stage8ViewportAndSlideFitTest {
     }
 
     @Test
-    fun `SessionActivity wires mobile UA, standard viewport, and fitBbbSlideNow on entry, modal, message, and rotation`() {
+    fun `SessionActivity wires mobile UA standard viewport and removes automatic fitBbbSlideNow calls while keeping manual helper`() {
         val src = resolveProjectFile("app/src/main/java/com/example/session/SessionActivity.kt").readText()
 
         // WebView mobile UA & standard viewport
@@ -134,33 +176,33 @@ class Stage8ViewportAndSlideFitTest {
         assertTrue(src.contains("loadWithOverviewMode = BbbWebViewConfig.LOAD_WITH_OVERVIEW_MODE"))
         assertTrue(src.contains("BbbWebViewConfig.buildModernMobileChromeUserAgent(userAgentString)"))
 
-        // Entry trigger & reset
-        assertTrue(src.contains("if (!slideFitOnEntryDone)"))
-        assertTrue(src.contains("slideFitOnEntryDone = false"))
+        // Automatic entry trigger removed
+        assertFalse(src.contains("slideFitOnEntryDone"))
 
-        // Modal dismissal trigger (first and second attempts)
+        // Modal dismissal automatic triggers removed
         val dismissStart = src.indexOf("private fun dismissSessionDetailsAndVerify(")
         val dismissEnd = src.indexOf("override fun onConfigurationChanged(")
         val dismissBody = src.substring(dismissStart, dismissEnd)
-        val dismissFitCount = Regex("fitBbbSlideNow\\(").findAll(dismissBody).count()
-        assertEquals(2, dismissFitCount)
+        assertEquals(0, Regex("fitBbbSlideNow\\(").findAll(dismissBody).count())
 
-        // Rotation trigger
+        // Rotation automatic trigger removed
         val rotStart = src.indexOf("override fun onConfigurationChanged(")
         val rotEnd = src.indexOf("private fun openBbbChatNow(")
         val rotBody = src.substring(rotStart, rotEnd)
-        assertTrue(rotBody.contains("fitBbbSlideNow("))
+        assertFalse(rotBody.contains("fitBbbSlideNow("))
 
-        // Message send trigger (covers greeting, farewell, and quick comments)
+        // Message send automatic trigger removed
         val sendStart = src.indexOf("private suspend fun sendMessageViaOpenChat(")
         val sendEnd = src.indexOf("private fun sendAutoMessageWithPanelOpen(")
         val sendBody = src.substring(sendStart, sendEnd)
-        assertTrue(sendBody.contains("fitBbbSlideNow("))
+        assertFalse(sendBody.contains("fitBbbSlideNow("))
 
-        // Header button wiring
+        // Manual helper and header wiring preserved
+        assertTrue(src.contains("internal fun fitBbbSlideNow("))
         assertTrue(src.contains("showRoomActions = progress.entryStatus == SessionStepStatus.DONE"))
         assertTrue(src.contains("onOpenChat = { openBbbChatNow() }"))
         assertTrue(src.contains("onFitSlide = { fitBbbSlideNow(userTriggered = true) }"))
+        assertTrue(src.contains("showFitSlideButton = false"))
 
         // AndroidManifest handles rotation cleanly via configChanges
         val manifest = resolveProjectFile("app/src/main/AndroidManifest.xml").readText()

@@ -265,8 +265,8 @@ class Stage14DomAlignmentTest {
     }
 
     @Test
-    fun `buildConfig version matches 1_4 and versionCode 18`() {
-        assertEquals("1.4", BuildConfig.VERSION_NAME)
-        assertEquals(18, BuildConfig.VERSION_CODE)
+    fun `buildConfig version matches 1_5 and versionCode 19`() {
+        assertEquals("1.5", BuildConfig.VERSION_NAME)
+        assertEquals(19, BuildConfig.VERSION_CODE)
     }
 }

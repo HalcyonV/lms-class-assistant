@@ -176,7 +176,6 @@ class SessionActivity : ComponentActivity() {
     private val pendingAutoMessages = ArrayDeque<QueuedAutoMessage>()
     private var sessionDetailsDismissInFlight = false
     private var detectedBbbDom = false
-    private var slideFitOnEntryDone = false
     private var waitingRoomActive = false
     private var waitingSinceMillis = 0L
     private var lastWaitingReloadMillis = 0L
@@ -195,6 +194,9 @@ class SessionActivity : ComponentActivity() {
     private val completedReasonState = mutableStateOf<String?>(null)
     private val waitingStoppedState = mutableStateOf(false)
     private val retryGenerationState = mutableIntStateOf(0)
+    private val isChatOpenState = mutableStateOf(false)
+    private val headerCollapsedState = mutableStateOf(false)
+    private var lastGreetingSkipLogKey: String = ""
     private var confirmBeforeQuickComment = true
     private val quickCommentConfirmController = QuickCommentConfirmController()
     private val pendingQuickConfirmState = mutableStateOf<PendingQuickComment?>(null)
@@ -204,6 +206,14 @@ class SessionActivity : ComponentActivity() {
     private val pendingChatConfirmState = mutableStateOf<PendingChatConfirmation?>(null)
 
     private fun isWakeTestSession(): Boolean = classId == ClassScheduler.WAKE_TEST_CLASS_ID
+
+    private fun isAnyTestSession(): Boolean = isWakeTestSession() || classId == "ui_lms_testroom"
+
+    private fun logGreetingGuardOnce(key: String, category: LogCategory, message: String) {
+        if (lastGreetingSkipLogKey == key) return
+        lastGreetingSkipLogKey = key
+        logEvent(category, message)
+    }
 
     private fun isBigBlueButtonUrl(url: String): Boolean {
         val lower = url.lowercase()
@@ -288,6 +298,8 @@ class SessionActivity : ComponentActivity() {
                     val quickFeedback by quickFeedbackState
                     val quickFeedbackIsError by quickFeedbackIsErrorState
                     val isNetworkOffline by isNetworkOfflineState
+                    val isChatOpen by isChatOpenState
+                    val isHeaderCollapsed by headerCollapsedState
 
                     LaunchedEffect(quickFeedback) {
                         if (quickFeedback != null) {
@@ -440,10 +452,6 @@ class SessionActivity : ComponentActivity() {
                                 showLoadingOverlayState.value = false
                                 showTopProgressState.value = false
                                 updateEntryStep(SessionStepStatus.DONE)
-                                if (!slideFitOnEntryDone) {
-                                    slideFitOnEntryDone = true
-                                    fitBbbSlideNow(wv = wv, delayMillis = 350L)
-                                }
                                 if (!wasInMeeting) {
                                     ClassAssistantService.updateStatus(
                                         this@SessionActivity,
@@ -560,17 +568,25 @@ class SessionActivity : ComponentActivity() {
                             // --- Audio Watchdog (confirmed listen-only, NO refresh on silence) ---
                             updateAudioFromInspection(wv, inspection)
 
-                            // --- Close «جزئیات جلسه» strictly after entering & joining audio (or if audio disabled/failed), verify closure, and re-close if it reappears ---
+                            // --- Close «جزئیات جلسه» strictly when inspection confirms it is open ---
                             val audioReadyForModalDismiss = inspection.audioState == "connected_listen_only" ||
                                 progressState.value.audioStatus == SessionStepStatus.DONE ||
                                 !joinAudioEnabled ||
                                 progressState.value.audioStatus == SessionStepStatus.FAILED
-                            if (inspection.inMeeting && audioReadyForModalDismiss && !sessionDetailsDismissInFlight) {
+                            if (inspection.inMeeting && audioReadyForModalDismiss && inspection.sessionDetailsOpen && !sessionDetailsDismissInFlight) {
                                 dismissSessionDetailsAndVerify(wv)
+                            } else if (inspection.inMeeting && audioReadyForModalDismiss && !inspection.sessionDetailsOpen &&
+                                isWakeTestSession() && !wakeTestModalClosed && !wakeTestModalSawNone
+                            ) {
+                                wakeTestModalSawNone = true
+                                maybeRecordWakeTestSuccess()
                             }
 
                             // --- Chat observer & greeting evaluation (one-time auto-open respects user closing chat) ---
                             if (inspection.inMeeting) {
+                                if (isChatOpenState.value != inspection.chatInputVisible) {
+                                    isChatOpenState.value = inspection.chatInputVisible
+                                }
                                 val effectiveGreetingSettings = if (greetingEnabled) {
                                     greetingSettings
                                 } else {
@@ -600,19 +616,87 @@ class SessionActivity : ComponentActivity() {
                                     sessionDetailsDismissInFlight = sessionDetailsDismissInFlight
                                 )
 
+                                val greetingAction = if (!isWakeTestSession() && !greetingSentFlag && !chatSendInFlight) {
+                                    ChatTimePolicy.evaluateGreeting(
+                                        session = buildSessionSnapshot(),
+                                        settings = effectiveGreetingSettings,
+                                        serverClock = serverClock,
+                                        alreadySent = greetingSentFlag
+                                    )
+                                } else {
+                                    null
+                                }
+                                val willAutoSendGreetingThisTick = canSendGreetingNow && (
+                                    isWakeTestSession() || greetingAction is TimeAwareChatAction.AutoSend
+                                )
+
+                                // Diagnostic logs (deduplicated) so greeting skips are never silent
+                                if (!isWakeTestSession() && !greetingSentFlag &&
+                                    greetingSettings.mode != ChatMessageMode.OFF && !greetingEnabled
+                                ) {
+                                    logGreetingGuardOnce(
+                                        key = "legacy_greeting_disabled",
+                                        category = LogCategory.MESSAGE,
+                                        message = "ارسال سلام انجام نشد: کلید اصلی سلام خودکار در تنظیمات خاموش است."
+                                    )
+                                } else if (greetingAction is TimeAwareChatAction.Suppressed) {
+                                    logGreetingGuardOnce(
+                                        key = "suppressed|${greetingAction.reason}",
+                                        category = LogCategory.MESSAGE,
+                                        message = "ارسال سلام انجام نشد: ${greetingAction.reason}"
+                                    )
+                                } else if (greetingAction is TimeAwareChatAction.DuplicateBlocked) {
+                                    logGreetingGuardOnce(
+                                        key = "duplicate|${greetingAction.reason}",
+                                        category = LogCategory.MESSAGE,
+                                        message = "ارسال سلام انجام نشد: ${greetingAction.reason}"
+                                    )
+                                } else if ((isWakeTestSession() || greetingAction is TimeAwareChatAction.AutoSend) && !canSendGreetingNow) {
+                                    val reasons = buildList {
+                                        if (inspection.modalBlocking) add("modalBlocking=true")
+                                        if (inspection.sessionDetailsOpen) add("sessionDetailsOpen=true")
+                                        if (!audioReadyForModalDismiss) add("audioReady=false")
+                                        if (sessionDetailsDismissInFlight) add("sessionDetailsDismissInFlight=true")
+                                        if (chatPanelOpeningInFlight) add("chatPanelOpeningInFlight=true")
+                                        if (greetingAttempts >= SessionStage4Rules.MAX_GREETING_ATTEMPTS) add("greetingAttempts=$greetingAttempts/${SessionStage4Rules.MAX_GREETING_ATTEMPTS}")
+                                        if (chatSendInFlight) add("chatSendInFlight=true")
+                                    }
+                                    if (reasons.isNotEmpty()) {
+                                        val key = "blocked|${reasons.joinToString(",")}"
+                                        logGreetingGuardOnce(
+                                            key = key,
+                                            category = LogCategory.SESSION,
+                                            message = "ارسال خودکار سلام موقتاً منتظر است: ${reasons.joinToString("، ")}"
+                                        )
+                                    }
+                                } else if (greetingAction is TimeAwareChatAction.RequestConfirmation &&
+                                    (inspection.modalBlocking || !audioReadyForModalDismiss)
+                                ) {
+                                    val confirmBlockReasons = buildList {
+                                        if (inspection.modalBlocking) add("پنجره باز روی صفحه")
+                                        if (!audioReadyForModalDismiss) add("صوت هنوز آماده نیست")
+                                    }
+                                    logGreetingGuardOnce(
+                                        key = "confirm_blocked|${confirmBlockReasons.joinToString(",")}",
+                                        category = LogCategory.SESSION,
+                                        message = "نوار تأیید سلام منتظر برطرف شدن مانع است: ${confirmBlockReasons.joinToString("، ")}"
+                                    )
+                                }
+
                                 if (inspection.chatInputVisible) {
                                     wv.evaluateJavascript(
                                         BbbAutomationScripts.buildInstallChatObserverJs(resolveCurrentUserDisplayName(app)),
                                         null
                                     )
-                                } else if (!canSendGreetingNow && SessionStage4Rules.shouldAutoOpenChatPanel(
+                                } else if (!willAutoSendGreetingThisTick && SessionStage4Rules.shouldAutoOpenChatPanel(
                                         alreadyAutoOpenedOnce = chatPanelAutoOpenedOnce,
                                         chatInputVisible = inspection.chatInputVisible,
                                         chatSendInFlight = chatSendInFlight,
                                         audioReadyForModalDismiss = audioReadyForModalDismiss,
                                         needPanelForGreetingOrFarewell = needChatForGreeting || needChatForFarewell,
                                         modalBlocking = inspection.modalBlocking,
-                                        chatPanelOpeningInFlight = chatPanelOpeningInFlight
+                                        chatPanelOpeningInFlight = chatPanelOpeningInFlight,
+                                        sessionDetailsDismissInFlight = sessionDetailsDismissInFlight
                                     )
                                 ) {
                                     chatPanelOpeningInFlight = true
@@ -643,12 +727,7 @@ class SessionActivity : ComponentActivity() {
                                         )
                                     }
                                 } else if (!greetingSentFlag && !chatSendInFlight) {
-                                    when (val action = ChatTimePolicy.evaluateGreeting(
-                                        session = buildSessionSnapshot(),
-                                        settings = effectiveGreetingSettings,
-                                        serverClock = serverClock,
-                                        alreadySent = greetingSentFlag
-                                    )) {
+                                    when (val action = greetingAction) {
                                         is TimeAwareChatAction.AutoSend -> {
                                             if (canSendGreetingNow) {
                                                 lastGreetingAttemptMillis = monotonicNow
@@ -675,7 +754,8 @@ class SessionActivity : ComponentActivity() {
                                             }
                                         }
                                         is TimeAwareChatAction.Suppressed,
-                                        is TimeAwareChatAction.DuplicateBlocked -> Unit
+                                        is TimeAwareChatAction.DuplicateBlocked,
+                                        null -> Unit
                                     }
                                 }
                             }
@@ -708,7 +788,11 @@ class SessionActivity : ComponentActivity() {
                                 errorText == null &&
                                 completedReason == null,
                             onOpenChat = { openBbbChatNow() },
-                            onFitSlide = { fitBbbSlideNow(userTriggered = true) }
+                            onFitSlide = { fitBbbSlideNow(userTriggered = true) },
+                            isCollapsed = isHeaderCollapsed,
+                            onToggleCollapse = { headerCollapsedState.value = !headerCollapsedState.value },
+                            showFitSlideButton = false,
+                            isChatOpen = isChatOpen
                         )
 
                         if (isNetworkOffline && completedReason == null) {
@@ -1019,6 +1103,8 @@ class SessionActivity : ComponentActivity() {
         greetingAttempts = 0
         chatPanelOpeningInFlight = false
         chatPanelAutoOpenedOnce = false
+        isChatOpenState.value = false
+        lastGreetingSkipLogKey = ""
         bbbTimerResetOnFirstUrl = false
         bbbEmptyReloadDone = false
         offlinePausedSinceMillis = 0L
@@ -1354,7 +1440,6 @@ class SessionActivity : ComponentActivity() {
                 val afterFirst = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterFirst == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» بسته شد و بسته شدن آن تأیید شد.")
-                    fitBbbSlideNow(wv = wv, delayMillis = 200L)
                     if (isWakeTestSession()) {
                         wakeTestModalClosed = true
                         maybeRecordWakeTestSuccess()
@@ -1369,7 +1454,6 @@ class SessionActivity : ComponentActivity() {
                 val afterSecond = evalJsString(wv, BbbAutomationScripts.IS_SESSION_DETAILS_MODAL_OPEN_JS)
                 if (afterSecond == "closed") {
                     logEvent(LogCategory.SESSION, "پنجره «جزئیات جلسه» با تلاش دوم بسته شد و تأیید شد.")
-                    fitBbbSlideNow(wv = wv, delayMillis = 200L)
                     if (isWakeTestSession()) {
                         wakeTestModalClosed = true
                         maybeRecordWakeTestSuccess()
@@ -1385,8 +1469,48 @@ class SessionActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        webViewRef?.let { wv ->
-            fitBbbSlideNow(wv = wv, delayMillis = 250L)
+    }
+
+    private suspend fun closeMobileChatPanelDetailed(wv: WebView): String {
+        if (chatSendInFlight) return "send_in_flight"
+        if (chatPanelOpeningInFlight) return "opening_in_flight"
+        chatPanelOpeningInFlight = true
+        try {
+            var hidChatOnce = false
+            repeat(2) {
+                val res = evalJsString(wv, BbbAutomationScripts.CLOSE_CHAT_PANEL_JS)
+                when (res) {
+                    "", "null" -> return "js_empty_or_timeout"
+                    "modal_blocking" -> return "modal_blocking"
+                    "already_closed" -> {
+                        chatPanelAutoOpenedOnce = true
+                        return "closed"
+                    }
+                    "clicked_hide_chat" -> {
+                        hidChatOnce = true
+                        delay(300L)
+                    }
+                    "clicked_close_drawer" -> {
+                        delay(300L)
+                        chatPanelAutoOpenedOnce = true
+                        return "closed"
+                    }
+                    "not_found" -> {
+                        if (hidChatOnce) return@repeat
+                        return "close_not_found"
+                    }
+                    else -> delay(250L)
+                }
+            }
+            val afterCheck = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS)
+            return if (afterCheck != "ready" && afterCheck != "input_disabled") {
+                chatPanelAutoOpenedOnce = true
+                "closed"
+            } else {
+                "close_not_found"
+            }
+        } finally {
+            chatPanelOpeningInFlight = false
         }
     }
 
@@ -1400,11 +1524,35 @@ class SessionActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch {
-            val opened = ensureMobileChatPanelOpen(wv)
-            if (opened) {
-                setQuickFeedback("پنل چت کلاس باز شد", isError = false)
+            val readyNow = evalJsString(wv, BbbAutomationScripts.CHECK_CHAT_READY_JS)
+            val isCurrentlyOpen = readyNow == "ready" || readyNow == "input_disabled"
+            if (isCurrentlyOpen) {
+                when (val closeResult = closeMobileChatPanelDetailed(wv)) {
+                    "closed" -> {
+                        isChatOpenState.value = false
+                        setQuickFeedback("پنل گپ بسته شد", isError = false)
+                    }
+                    "send_in_flight" -> setQuickFeedback("در حال ارسال پیام؛ چند لحظه صبر کنید", isError = false)
+                    "modal_blocking" -> setQuickFeedback("ابتدا پنجره باز روی صفحه را ببندید", isError = true)
+                    "opening_in_flight" -> return@launch
+                    else -> {
+                        setQuickFeedback("امکان تغییر وضعیت گپ فراهم نشد", isError = true)
+                        logEvent(LogCategory.SESSION, "تغییر وضعیت پنل گپ ناموفق بود ($closeResult).")
+                    }
+                }
             } else {
-                setQuickFeedback("دکمه چت هنوز در دسترس نیست", isError = true)
+                when (val openResult = ensureMobileChatPanelOpenDetailed(wv, markAutoOpenedOnSuccess = true)) {
+                    "ready" -> {
+                        isChatOpenState.value = true
+                        setQuickFeedback("پنل گپ باز شد", isError = false)
+                    }
+                    "modal_blocking" -> setQuickFeedback("ابتدا پنجره باز روی صفحه را ببندید", isError = true)
+                    "opening_in_flight" -> return@launch
+                    else -> {
+                        setQuickFeedback("امکان تغییر وضعیت گپ فراهم نشد", isError = true)
+                        logEvent(LogCategory.SESSION, "تغییر وضعیت پنل گپ ناموفق بود ($openResult).")
+                    }
+                }
             }
         }
     }
@@ -1591,7 +1739,6 @@ class SessionActivity : ComponentActivity() {
         val verified = evalJsString(wv, BbbAutomationScripts.buildVerifyChatMessageSentJs(text))
         if (verified == "verified_in_list" || verified == "verified_cleared") {
             lastSentMessageAtMillis = monotonicNowMillis()
-            fitBbbSlideNow(wv = wv, delayMillis = 200L)
         }
         return verified
     }
@@ -1640,7 +1787,7 @@ class SessionActivity : ComponentActivity() {
                             chatConfirmController.markAlreadySent(ConfirmMessageKind.GREETING)
                             pendingChatConfirmState.value = chatConfirmController.pending
                             updateGreetingStep(SessionStepStatus.DONE)
-                            if (!isWakeTestSession() && classId.isNotBlank()) {
+                            if (!isAnyTestSession() && classId.isNotBlank()) {
                                 app.container.repository.markGreetingSentDurable(
                                     buildSessionSnapshot(),
                                     nowMillis = verifiedAt
@@ -1665,7 +1812,7 @@ class SessionActivity : ComponentActivity() {
                                 closingStatus = SessionStepStatus.DONE,
                                 closingLabel = "خداحافظی ارسال شد"
                             )
-                            if (!isWakeTestSession() && classId.isNotBlank()) {
+                            if (!isAnyTestSession() && classId.isNotBlank()) {
                                 // Sending farewell is a user chat flag ONLY; never marks class ended on server.
                                 app.container.repository.markFarewellSentDurable(
                                     buildSessionSnapshot(),
@@ -1744,6 +1891,7 @@ class SessionActivity : ComponentActivity() {
         totalOfflinePausedMillis = 0L
         greetingAttempts = 0
         chatPanelOpeningInFlight = false
+        isChatOpenState.value = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -1786,6 +1934,8 @@ class SessionActivity : ComponentActivity() {
         totalOfflinePausedMillis = 0L
         greetingAttempts = 0
         chatPanelOpeningInFlight = false
+        isChatOpenState.value = false
+        lastGreetingSkipLogKey = ""
         retryGenerationState.value += 1
         applyLockScreenWakeFlags()
         lifecycleScope.launch {
@@ -1802,6 +1952,7 @@ class SessionActivity : ComponentActivity() {
         waitingStoppedState.value = false
         greetingAttempts = 0
         chatPanelOpeningInFlight = false
+        isChatOpenState.value = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -1919,7 +2070,7 @@ class SessionActivity : ComponentActivity() {
                         chatConfirmController.markAlreadySent(ConfirmMessageKind.GREETING)
                         pendingChatConfirmState.value = chatConfirmController.pending
                         updateGreetingStep(SessionStepStatus.DONE)
-                        if (!isWakeTestSession() && classId.isNotBlank()) {
+                        if (!isAnyTestSession() && classId.isNotBlank()) {
                             app.container.repository.markGreetingSentDurable(
                                 buildSessionSnapshot(),
                                 nowMillis = verifiedAt
@@ -1933,7 +2084,7 @@ class SessionActivity : ComponentActivity() {
                             closingStatus = SessionStepStatus.DONE,
                             closingLabel = "خداحافظی ارسال شد (دستی)"
                         )
-                        if (!isWakeTestSession() && classId.isNotBlank()) {
+                        if (!isAnyTestSession() && classId.isNotBlank()) {
                             app.container.repository.markFarewellSentDurable(
                                 buildSessionSnapshot(),
                                 nowMillis = verifiedAt
@@ -1947,7 +2098,17 @@ class SessionActivity : ComponentActivity() {
                     )
                 } else {
                     updateChipStatus(chipIndex, QuickChipStatus.FAILED)
-                    val reason = if (result == "panel_closed") "پنل چت باز نشد" else "ارسال نشد"
+                    val reason = when (result) {
+                        "modal_blocking" -> "ابتدا پنجره باز روی صفحه را ببندید"
+                        "chat_input_disabled", "input_disabled" -> "ورودی گپ هنوز فعال نیست"
+                        "chat_not_found",
+                        "chat_waiting",
+                        "drawer_already_open",
+                        "chat_input_hidden",
+                        "opening_in_flight",
+                        "js_empty_or_timeout" -> "پنل گپ باز نشد"
+                        else -> "ارسال نشد"
+                    }
                     setQuickFeedback(reason, isError = true)
                     logEvent(LogCategory.ERROR, "ارسال سریع «$clean» ناموفق ($result).")
                 }
@@ -1977,6 +2138,7 @@ class SessionActivity : ComponentActivity() {
         waitingStoppedState.value = false
         greetingAttempts = 0
         chatPanelOpeningInFlight = false
+        isChatOpenState.value = false
         pendingAutoMessages.clear()
         quickCommentConfirmController.onSessionClosed()
         pendingQuickConfirmState.value = null
@@ -2077,7 +2239,7 @@ class SessionActivity : ComponentActivity() {
                 closingStatus = SessionStepStatus.DONE,
                 closingLabel = "خداحافظی ارسال شد (دستی)"
             )
-            if (classId.isNotBlank()) {
+            if (!isAnyTestSession() && classId.isNotBlank()) {
                 lifecycleScope.launch {
                     app.container.repository.markFarewellSentDurable(
                         buildSessionSnapshot(),
@@ -2487,7 +2649,8 @@ class SessionActivity : ComponentActivity() {
         showTopProgressState.value = false
         showAudioRetryState.value = false
         detectedBbbDom = false
-        slideFitOnEntryDone = false
+        isChatOpenState.value = false
+        lastGreetingSkipLogKey = ""
         waitingRoomActive = false
         waitingSinceMillis = 0L
         lastWaitingReloadMillis = 0L
@@ -2543,14 +2706,14 @@ class SessionActivity : ComponentActivity() {
         extraAllowedHost = settings.extraBbbHost
         quickCommentsState.value = settings.quickComments
 
-        val persisted = if (isWakeTestSession()) null else app.container.repository.getSessionById(classId)
+        val persisted = if (isAnyTestSession()) null else app.container.repository.getSessionById(classId)
         if (sourceDateLabel.isBlank() && persisted?.sourceDateLabel?.isNotBlank() == true) {
             sourceDateLabel = persisted.sourceDateLabel
         }
         if (userDisplayName.isBlank()) {
             userDisplayName = app.container.userDisplayName.value.orEmpty()
         }
-        val durableFlags = if (isWakeTestSession()) {
+        val durableFlags = if (isAnyTestSession()) {
             null
         } else {
             app.container.repository.getSessionMessageFlags(buildSessionSnapshot())
@@ -2626,6 +2789,10 @@ class SessionActivity : ComponentActivity() {
                     return
                 }
             }
+        }
+
+        if (classId == "ui_lms_testroom") {
+            startTimeMillis = unifiedNowMillis()
         }
 
         loadingTitleState.value = "در حال باز کردن صفحه جلسه..."
@@ -2721,10 +2888,11 @@ internal object SessionStage4Rules {
         audioReadyForModalDismiss: Boolean,
         needPanelForGreetingOrFarewell: Boolean,
         modalBlocking: Boolean = false,
-        chatPanelOpeningInFlight: Boolean = false
+        chatPanelOpeningInFlight: Boolean = false,
+        sessionDetailsDismissInFlight: Boolean = false
     ): Boolean {
         if (alreadyAutoOpenedOnce) return false
-        if (modalBlocking || chatPanelOpeningInFlight) return false
+        if (modalBlocking || chatPanelOpeningInFlight || sessionDetailsDismissInFlight) return false
         if (chatInputVisible || chatSendInFlight || !audioReadyForModalDismiss) return false
         return needPanelForGreetingOrFarewell
     }

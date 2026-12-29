@@ -387,7 +387,8 @@ object BbbAutomationScripts {
             visibleSnippet: visibleSnippet,
             isWaitingForClass: isWaitingForClass,
             hasMeetingEndedText: hasMeetingEndedText,
-            modalBlocking: modalBlocking
+            modalBlocking: modalBlocking,
+            sessionDetailsOpen: sessionDetailsOpen
           });
         })();
     """.trimIndent()
@@ -676,10 +677,10 @@ object BbbAutomationScripts {
 
     /**
      * Opens the mobile BBB Public Chat side panel step by step using exact LMS elements:
-     * 1. Returns 'already_open' if the public chat input («ورودی پیام برای گپ گپ عمومی» / placeholder «پیام گپ عمومی»)
-     *    or public send button («ارسال پیام») is visible.
-     * 2. Returns 'modal_blocking' if an audio modal («نحوهٔ پیوستن به صدا را انتخاب کنید») or session details modal
-     *    («بستن جزئیات جلسه») blocks the panel.
+     * 1. Returns 'modal_blocking' FIRST if an audio modal («چگونه می‌خواهید صدای خود را متصل کنید؟» /
+     *    «نحوهٔ پیوستن به صدا را انتخاب کنید») or session details modal («بستن جزئیات جلسه») blocks the panel.
+     * 2. Returns 'already_open' if the public chat input («ورودی پیام برای گپ گپ عمومی» / placeholder «پیام گپ عمومی»)
+     *    is visible and enabled (or 'chat_input_disabled' if visible and disabled).
      * 3. Clicks public-only «گپ عمومی» / «چت عمومی» (explicitly filtering OUT «گپ خصوصی» / private chat and
      *    FORBIDDING «پنهان‌سازی گپ عمومی» as an opener) -> 'clicked_public_chat'.
      * 4. Checks drawer_already_open so «تغییر وضعیت نمایش کاربران و پیام‌ها» is never toggled closed.
@@ -849,11 +850,16 @@ object BbbAutomationScripts {
             'button[aria-label*="فهرست کاربران"]'
           ];
           for (var d = 0; d < drawerSelectors.length; d++) {
-            var dr = document.querySelector(drawerSelectors[d]);
-            if (isVisible(dr)) {
-              dr.click();
-              afterOpenNotify();
-              return 'clicked_users_drawer';
+            var drList = document.querySelectorAll(drawerSelectors[d]);
+            for (var di = 0; di < drList.length; di++) {
+              var dr = drList[di];
+              if (isVisible(dr)) {
+                var drLbl = norm((dr.innerText || '') + ' ' + (dr.getAttribute('aria-label') || '') + ' ' + (dr.getAttribute('data-test') || ''));
+                if (forbidden(drLbl)) continue;
+                dr.click();
+                afterOpenNotify();
+                return 'clicked_users_drawer';
+              }
             }
           }
           for (var t = 0; t < buttons.length; t++) {
@@ -866,6 +872,182 @@ object BbbAutomationScripts {
               afterOpenNotify();
               return 'clicked_users_drawer';
             }
+          }
+          return 'not_found';
+        })();
+    """.trimIndent()
+
+    /**
+     * Closes ONLY the Public Chat panel (and lingering mobile user-list drawer on narrow screens)
+     * strictly on explicit user toggle tap. Never called automatically from the room monitor loop.
+     */
+    val CLOSE_CHAT_PANEL_JS: String = """
+        (function() {
+          $NORM_TEXT_JS_FN
+          $VISIBILITY_JS_FN
+          $AUDIO_MODAL_JS_FN
+          $PRIVATE_CHAT_JS_FN
+          function norm(s) { return normText(s); }
+          function isClickable(el) {
+            return !!el && !el.disabled && isElementVisible(el);
+          }
+          function forbiddenClose(t) {
+            return t.includes('closemodal') ||
+                   t.includes('audiomodal') ||
+                   t.includes('sessiondetailsmodal') ||
+                   t.includes('leavemeetingdropdown') ||
+                   t.includes('directlogoutbutton') ||
+                   t.includes('endmeetingbutton') ||
+                   t.includes('microphone') || t.includes('microphonebtn') ||
+                   t.includes(norm('میکروفون')) || t.includes(norm('میکروفن')) ||
+                   t.includes('joinvideo') || t.includes(norm('هم رسانی دوربین')) ||
+                   t.includes('raisehandbtn') ||
+                   t.includes('reactionsbutton') ||
+                   t.includes('leave audio') || t.includes('leaveaudio') ||
+                   t.includes('leavelistenonly') ||
+                   t.includes('logout') || t.includes(norm('خروج')) ||
+                   t.includes(norm('ترک کردن')) ||
+                   t.includes('privatechat');
+          }
+          function hasBlockingModal() {
+            var dialogs = Array.from(document.querySelectorAll('[data-test="audioModal"], [role="dialog"]'));
+            for (var m = 0; m < dialogs.length; m++) {
+              if (isAudioModalEl(dialogs[m])) return true;
+            }
+            var detailsModals = Array.from(document.querySelectorAll('[data-test="sessionDetailsModal"]'));
+            for (var dm = 0; dm < detailsModals.length; dm++) {
+              if (isElementVisible(detailsModals[dm]) && !isInsideAudioModal(detailsModals[dm])) return true;
+            }
+            var closeBtns = document.querySelectorAll('button[aria-label]');
+            for (var k = 0; k < closeBtns.length; k++) {
+              var cb = closeBtns[k];
+              if (!isElementVisible(cb) || isInsideAudioModal(cb)) continue;
+              if (norm(cb.getAttribute('aria-label') || '') === norm('بستن جزئیات جلسه')) return true;
+            }
+            return false;
+          }
+          function isPublicChatInputOpen() {
+            var inputs = document.querySelectorAll('#message-input, [data-test="messageInput"], textarea, input[type="text"], input:not([type="hidden"])');
+            for (var i = 0; i < inputs.length; i++) {
+              var inp = inputs[i];
+              if (!isElementVisible(inp) || isPrivateChatEl(inp)) continue;
+              var id = (inp.id || '').toLowerCase();
+              var dt = (inp.getAttribute('data-test') || '').toLowerCase();
+              var aria = norm(inp.getAttribute('aria-label') || '');
+              var ph = norm(inp.getAttribute('placeholder') || '');
+              if (id === 'message-input' || dt === 'messageinput' ||
+                  aria.includes(norm('ورودی پیام برای گپ گپ عمومی')) ||
+                  ph.includes(norm('پیام گپ عمومی')) ||
+                  ph.includes('chat') ||
+                  ph.includes(norm('پیام'))) {
+                return true;
+              }
+            }
+            return false;
+          }
+          function isDrawerOpen() {
+            var userLists = document.querySelectorAll('[data-test="userList"], [data-test="userListContent"]');
+            for (var u = 0; u < userLists.length; u++) {
+              if (isElementVisible(userLists[u])) return true;
+            }
+            var toggleBtns = document.querySelectorAll('[data-test="toggleUserList"], [data-test="userListToggleButton"], [data-test="toggleUserListButton"]');
+            for (var tb = 0; tb < toggleBtns.length; tb++) {
+              if (toggleBtns[tb].getAttribute('aria-expanded') === 'true') return true;
+            }
+            var allBtns = document.querySelectorAll('button[aria-label]');
+            for (var ab = 0; ab < allBtns.length; ab++) {
+              var lblT = norm(allBtns[ab].getAttribute('aria-label') || '');
+              if (lblT.includes(norm('تغییر وضعیت نمایش کاربران و پیام‌ها')) && allBtns[ab].getAttribute('aria-expanded') === 'true') {
+                return true;
+              }
+            }
+            return false;
+          }
+          function clickHideChatButton() {
+            var hideSelectors = [
+              'button[data-test="hidePublicChat"]',
+              'button[data-test="closeChat"]',
+              '[data-test="hidePublicChat"]',
+              '[data-test="closeChat"]'
+            ];
+            for (var s = 0; s < hideSelectors.length; s++) {
+              var nodes = document.querySelectorAll(hideSelectors[s]);
+              for (var n = 0; n < nodes.length; n++) {
+                var el = nodes[n];
+                if (!isClickable(el) || isInsideAudioModal(el) || isPrivateChatEl(el)) continue;
+                var elLbl = norm((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-test') || ''));
+                if (forbiddenClose(elLbl)) continue;
+                el.click();
+                try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+                return true;
+              }
+            }
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+              var b = btns[i];
+              if (!isClickable(b) || isInsideAudioModal(b) || isPrivateChatEl(b)) continue;
+              var lbl = norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test') || ''));
+              if (!lbl || forbiddenClose(lbl)) continue;
+              if (lbl.includes(norm('پنهان‌سازی گپ عمومی')) ||
+                  lbl.includes(norm('بستن گپ عمومی')) ||
+                  lbl.includes(norm('بستن چت عمومی')) ||
+                  lbl.includes('hide public chat') ||
+                  lbl.includes('close public chat')) {
+                b.click();
+                try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+                return true;
+              }
+            }
+            return false;
+          }
+          function clickDrawerToggleToClose() {
+            var drawerSelectors = [
+              '[data-test="toggleUserList"]',
+              '[data-test="userListToggleButton"]',
+              '[data-test="toggleUserListButton"]'
+            ];
+            for (var d = 0; d < drawerSelectors.length; d++) {
+              var nodes = document.querySelectorAll(drawerSelectors[d]);
+              for (var n = 0; n < nodes.length; n++) {
+                var dr = nodes[n];
+                if (!isClickable(dr) || isInsideAudioModal(dr) || isPrivateChatEl(dr)) continue;
+                var dLbl = norm((dr.innerText || '') + ' ' + (dr.getAttribute('aria-label') || '') + ' ' + (dr.getAttribute('data-test') || ''));
+                if (forbiddenClose(dLbl)) continue;
+                dr.click();
+                try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+                return true;
+              }
+            }
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var t = 0; t < btns.length; t++) {
+              var bt = btns[t];
+              if (!isClickable(bt) || isInsideAudioModal(bt) || isPrivateChatEl(bt)) continue;
+              var tLbl = norm((bt.innerText || '') + ' ' + (bt.getAttribute('aria-label') || '') + ' ' + (bt.getAttribute('data-test') || ''));
+              if (!tLbl || forbiddenClose(tLbl)) continue;
+              if (tLbl.includes(norm('تغییر وضعیت نمایش کاربران و پیام‌ها'))) {
+                bt.click();
+                try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+                return true;
+              }
+            }
+            return false;
+          }
+
+          if (hasBlockingModal()) {
+            return 'modal_blocking';
+          }
+          var isChatOpen = isPublicChatInputOpen();
+          var isNarrow = (window.innerWidth || 0) <= 768;
+          var drawerOpen = isDrawerOpen();
+
+          if (isChatOpen && clickHideChatButton()) {
+            return 'clicked_hide_chat';
+          }
+          if ((isChatOpen || (isNarrow && drawerOpen)) && clickDrawerToggleToClose()) {
+            return 'clicked_close_drawer';
+          }
+          if (!isChatOpen && !(isNarrow && drawerOpen)) {
+            return 'already_closed';
           }
           return 'not_found';
         })();
@@ -1371,6 +1553,7 @@ object BbbAutomationScripts {
         return """
             (function() {
               $NORM_TEXT_JS_FN
+              $VISIBILITY_JS_FN
               $PRIVATE_CHAT_JS_FN
               function isPrivateEl(el) { return isPrivateChatEl(el); }
               var target = normText($quoted);
@@ -1379,6 +1562,7 @@ object BbbAutomationScripts {
               for (var k = 0; k < inputs.length; k++) {
                 if (!isPrivateEl(inputs[k])) {
                   var el = inputs[k];
+                  if (!isElementVisible(el)) continue;
                   var id = (el.id || '').toLowerCase();
                   var dt = (el.getAttribute('data-test') || '').toLowerCase();
                   var aria = normText(el.getAttribute('aria-label') || '');

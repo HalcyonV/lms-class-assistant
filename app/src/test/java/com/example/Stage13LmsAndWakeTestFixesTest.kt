@@ -525,32 +525,32 @@ class Stage13LmsAndWakeTestFixesTest {
         ClassScheduler.cancelWakeUpTest(context)
     }
 
-    // --- Item 6: Version 1.4 / versionCode 18 & unchanged v1.0.0 tag/links ---
+    // --- Item 6: Version 1.5 / versionCode 19 & unchanged v1.0.0 tag/links ---
     @Test
-    fun `item6 version bumped to 1_4 code 18 consistently while keeping v1_0_0 tag and README rule`() {
-        assertEquals("1.4", BuildConfig.VERSION_NAME)
-        assertEquals(18, BuildConfig.VERSION_CODE)
+    fun `item6 version bumped to 1_5 code 19 consistently while keeping v1_0_0 tag and README rule`() {
+        assertEquals("1.5", BuildConfig.VERSION_NAME)
+        assertEquals(19, BuildConfig.VERSION_CODE)
 
         val versionJson = JSONObject(File(projectRoot(), "docs/version.json").readText())
         assertEquals(
             setOf("versionCode", "versionName", "minSupportedVersionCode", "downloadUrl"),
             versionJson.keys().asSequence().toSet()
         )
-        assertEquals(18, versionJson.getInt("versionCode"))
-        assertEquals("1.4", versionJson.getString("versionName"))
+        assertEquals(19, versionJson.getInt("versionCode"))
+        assertEquals("1.5", versionJson.getString("versionName"))
         assertEquals(1, versionJson.getInt("minSupportedVersionCode"))
         assertEquals("https://halcyonv.github.io/lms-class-assistant/", versionJson.getString("downloadUrl"))
 
         val html = File(projectRoot(), "docs/index.html").readText()
-        assertTrue(html.contains("نسخه فعلی: 1.4"))
+        assertTrue(html.contains("نسخه فعلی: 1.5"))
         assertTrue(html.contains("releases/download/v1.0.0/lms-assistant.apk"))
         assertTrue(html.contains("releases/tag/v1.0.0"))
-        assertFalse(html.contains("v1.4"))
+        assertFalse(html.contains("v1.5"))
 
         val readme = File(projectRoot(), "README.md").readText()
         assertNotNull(readme)
         assertTrue(readme.contains("نیمکت"))
-        assertTrue(readme.lines().any { it.trim() == "1.4" })
+        assertTrue(readme.lines().any { it.trim() == "1.5" })
         assertTrue(readme.contains("## Versioning Rule"))
     }
 }
